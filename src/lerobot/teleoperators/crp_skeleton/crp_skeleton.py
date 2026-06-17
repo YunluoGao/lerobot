@@ -14,11 +14,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CRP skeleton teleoperator: pass-through labels from robot command ROS topics.
+"""CRP skeleton teleoperator: pass-through labels from robot command topics.
 
 Subscribes to the **commands sent to the robot** (post exoskeleton mapping / smoothing):
   - ``/motor_command`` — body + arms (``ti5_interfaces/msg/MotorCommand``)
   - ``/skillfulHand_command`` — dexterous hands L/R (``ti5_interfaces/msg/SkillfulHandCommand``)
+
+Transport:
+  - ``transport=ros`` — rclpy subscribe on 2404
+  - ``transport=grpc`` — ``StreamMotorCommand`` / ``StreamSkillfulHandCommand`` from 2204 bridge
 
 No LeRobot processor steps — values are recorded verbatim for ``lerobot-record-humanoid``.
 """
@@ -66,11 +70,20 @@ class CRPSkeleton(Teleoperator):
         self._last_action: dict[str, float] = dict.fromkeys(self._all_action_keys, 0.0)
 
         self._ros = RosSpinSession()
+        self._rpc = None
         self._ros_motor_enabled = bool(config.motor_command_topic.strip())
         self._ros_hand_enabled = bool(config.skillful_hand_command_topic.strip())
-        self._ros_configured = self._ros_motor_enabled or self._ros_hand_enabled
+        self._ros_configured = config.transport == "ros" and (
+            self._ros_motor_enabled or self._ros_hand_enabled
+        )
+        self._grpc_configured = config.transport == "grpc"
+        self._io_configured = self._ros_configured or self._grpc_configured
         self._warned_stub_action = False
         self._connected = False
+
+    @property
+    def _use_grpc(self) -> bool:
+        return self.config.transport == "grpc"
 
     @cached_property
     def action_features(self) -> dict[str, type]:
@@ -84,7 +97,10 @@ class CRPSkeleton(Teleoperator):
     def is_connected(self) -> bool:
         if not self._connected:
             return False
-        if self._ros_configured and not self._ros.is_alive:
+        if self._use_grpc:
+            if self._rpc is None or not self._rpc.is_connected:
+                return False
+        elif self._ros_configured and not self._ros.is_alive:
             return False
         return True
 
@@ -103,6 +119,38 @@ class CRPSkeleton(Teleoperator):
         for i, key in enumerate(keys):
             if i < len(fingerpara1) and key in self._last_action:
                 self._last_action[key] = float(fingerpara1[i])
+
+    def _connect_grpc(self) -> None:
+        from lerobot.robots.crp_humanoid._robot_rpc import Robot2204
+
+        self._rpc = Robot2204(
+            server_addr=self.config.grpc_server,
+            stream_rate_hz=self.config.grpc_stream_rate_hz,
+        )
+        self._rpc.connect(timeout_sec=self.config.grpc_connect_timeout_sec)
+        logger.info("%s connected via gRPC to %s", self, self.config.grpc_server)
+
+    def _disconnect_grpc(self) -> None:
+        if self._rpc is not None:
+            self._rpc.disconnect()
+            self._rpc = None
+
+    def _sync_action_from_grpc(self) -> None:
+        if self._rpc is None:
+            return
+        motor_cmd = self._rpc.get_motor_command_detail()
+        hand_cmd = self._rpc.get_skillful_hand_command_detail()
+        with self._action_lock:
+            if motor_cmd:
+                for motor_id, target in zip(motor_cmd["motor_ids"], motor_cmd["targets"]):
+                    stem = motor_stem_for_id(int(motor_id), self.config.ros_joint_names)
+                    key = f"{stem}.pos"
+                    if key in self._last_action:
+                        self._last_action[key] = float(target)
+            if hand_cmd:
+                self._update_hand_command(
+                    hand_cmd["control_skillful_hand_id"], hand_cmd["fingerpara1"]
+                )
 
     def _init_ros_node(self) -> None:
         if not self._ros_configured:
@@ -149,31 +197,39 @@ class CRPSkeleton(Teleoperator):
     def connect(self, calibrate: bool = True) -> None:
         if self.is_connected:
             raise DeviceAlreadyConnectedError(f"{self} already connected")
-        if self._ros_configured:
+        if self._use_grpc:
+            self._connect_grpc()
+        elif self._ros_configured:
             self._init_ros_node()
         self._connected = True
-        logger.info("%s connected (ROS pass-through command labels).", self)
+        transport_label = "gRPC" if self._use_grpc else "ROS"
+        logger.info("%s connected (%s pass-through command labels).", self, transport_label)
 
     def disconnect(self) -> None:
         if not self._connected:
             raise DeviceNotConnectedError(f"{self} is not connected.")
-        self._shutdown_ros_node()
+        if self._use_grpc:
+            self._disconnect_grpc()
+        else:
+            self._shutdown_ros_node()
         self._connected = False
         logger.info("%s disconnected.", self)
 
     def get_action(self) -> RobotAction:
-        """Latest robot command targets from ROS (no unit / frame conversion here)."""
+        """Latest robot command targets (no unit / frame conversion here)."""
         if not self.is_connected:
             raise DeviceNotConnectedError(f"{self} is not connected.")
+
+        if self._use_grpc:
+            self._sync_action_from_grpc()
 
         with self._action_lock:
             out = {k: float(self._last_action.get(k, 0.0)) for k in self._action_keys}
 
-        if not self._ros_configured and not self._warned_stub_action:
+        if not self._io_configured and not self._warned_stub_action:
             self._warned_stub_action = True
             logger.warning(
-                "%s: returning stub actions (clear motor_command_topic / "
-                "skillful_hand_command_topic for intentional stub mode).",
+                "%s: returning stub actions (use transport=grpc/ros with topics configured).",
                 self,
             )
 

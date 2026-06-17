@@ -34,8 +34,13 @@ class CRPSkeletonConfig(TeleoperatorConfig):
     records them verbatim — no LeRobot processor pipeline.
     """
 
-    # Unused for ROS-only hardware; kept for CLI compatibility.
+    # Unused for ROS/gRPC hardware; kept for CLI compatibility.
     port: str = "ros"
+
+    transport: str = "ros"
+    grpc_server: str = "192.168.15.100:50051"
+    grpc_stream_rate_hz: float = 100.0
+    grpc_connect_timeout_sec: float = 10.0
 
     # Body + arm commands: ``ti5_interfaces/msg/MotorCommand`` (position mode, rad).
     motor_command_topic: str = "/motor_command"
@@ -56,3 +61,7 @@ class CRPSkeletonConfig(TeleoperatorConfig):
             NUM_BODY_MOTORS_DEFAULT, HAND_FINGERS_PER_SIDE_DEFAULT
         )
     )
+
+    def __post_init__(self) -> None:
+        if self.transport not in ("ros", "grpc"):
+            raise ValueError(f"transport must be 'ros' or 'grpc', got {self.transport!r}")

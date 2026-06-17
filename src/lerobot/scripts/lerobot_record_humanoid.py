@@ -38,12 +38,28 @@ Cameras (OrbbecSDK v2 via ``pyorbbecsdk2``, default 640x480 @ 30 FPS):
 ``CRPHumanoid.send_action()`` to publish the same command topics.
 
 Prerequisites:
-  - ROS2 stack and record/control nodes running independently.
-  - ``ti5_interfaces`` available in the ROS workspace (``source install/setup.bash``).
+  - ROS2 stack and record/control nodes running independently (``transport=ros``), **or**
+    ``ros2_grpc_bridge`` on 2204 with ``transport=grpc`` (no ROS on 2404).
+  - ``ti5_interfaces`` in ROS workspace when using ``transport=ros``.
+  - ``grpcio`` when using ``transport=grpc`` (``pip install grpcio`` or ``lerobot[crp-humanoid]``).
   - ``pyorbbecsdk2`` for Orbbec cameras (``pip install pyorbbecsdk2`` in your conda env).
   - Orbbec udev rules installed; assign each camera a ``serial_number`` via ``--robot.cameras``.
 
-Example:
+Example (gRPC, no ROS on 2404):
+
+```shell
+lerobot-record-humanoid \\
+    --robot.type=crp_humanoid \\
+    --robot.transport=grpc \\
+    --robot.grpc_server=192.168.15.100:50051 \\
+    --teleop.type=crp_skeleton \\
+    --teleop.transport=grpc \\
+    --teleop.grpc_server=192.168.15.100:50051 \\
+    --dataset.repo_id=<user>/crp_humanoid_demo \\
+    --action_source=teleop
+```
+
+Example (ROS on 2404):
 
 ```shell
 lerobot-record-humanoid \\

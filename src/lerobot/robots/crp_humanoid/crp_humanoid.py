@@ -14,15 +14,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CRP humanoid: ROS observation feedback and command publishing (ti5_interfaces).
+"""CRP humanoid: ROS or gRPC observation feedback and command publishing (ti5_interfaces).
 
 Feedback (observation):
   - ``/multi_motor_state`` — body + arms (20 motors, position in rad)
-  - ``/joint_skillful_hand_state`` — dexterous hand finger positions
+  - Hand state — ``/joint_skillful_hand_state`` (ROS) or bridged gRPC stream
 
 Commands (``send_action`` / deploy):
   - ``/motor_command`` — ``MotorCommand`` (position mode by default)
   - ``/skillfulHand_command`` — ``SkillfulHandCommand`` (L/R per message)
+
+Transport:
+  - ``transport=ros`` — rclpy on 2404 (requires ROS2 + ti5_interfaces)
+  - ``transport=grpc`` — ``Robot2204`` client to 2204 ``ros2_grpc_bridge`` (no ROS on 2404)
 
 Cameras (OrbbecSDK v2 via ``pyorbbecsdk2``, default 640x480 @ 30 FPS):
   - ``head``, ``left_wrist``, ``right_wrist`` — USB Orbbec (``OrbbecCameraConfig``)
@@ -35,6 +39,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import cached_property
 from typing import Any
 
@@ -79,19 +84,29 @@ class CRPHumanoid(Robot):
         self.cameras = make_cameras_from_configs(config.cameras)
 
         self._ros = RosSpinSession()
+        self._rpc = None
         self._state_lock = threading.Lock()
         self._last_motor_positions: dict[str, float] = {
             f"{stem}.pos": 0.0 for stem in self._motor_stems
         }
         self._last_hand_positions: dict[str, float] = dict.fromkeys(self._hand_obs_keys, 0.0)
 
-        self._ros_feedback_enabled = bool(
-            config.multi_motor_state_topic.strip() or config.joint_skillful_hand_state_topic.strip()
+        self._ros_feedback_enabled = (
+            config.transport == "grpc"
+            or bool(
+                config.multi_motor_state_topic.strip()
+                or config.joint_skillful_hand_state_topic.strip()
+            )
         )
-        self._ros_command_enabled = bool(
-            config.motor_command_topic.strip() or config.skillful_hand_command_topic.strip()
+        self._ros_command_enabled = (
+            config.transport == "grpc"
+            or bool(
+                config.motor_command_topic.strip() or config.skillful_hand_command_topic.strip()
+            )
         )
-        self._ros_enabled = self._ros_feedback_enabled or self._ros_command_enabled
+        self._ros_enabled = config.transport == "ros" and (
+            self._ros_feedback_enabled or self._ros_command_enabled
+        )
 
         self._motor_cmd_pub = None
         self._hand_cmd_pub = None
@@ -100,6 +115,11 @@ class CRPHumanoid(Robot):
 
         self._warned_stub_state = False
         self._connected = False
+        self._camera_read_pool: ThreadPoolExecutor | None = None
+
+    @property
+    def _use_grpc(self) -> bool:
+        return self.config.transport == "grpc"
 
     @property
     def _cameras_ft(self) -> dict[str, tuple]:
@@ -114,7 +134,7 @@ class CRPHumanoid(Robot):
 
     @property
     def _needs_ros_node(self) -> bool:
-        return self._ros_enabled or bool(self._ros_image_cameras)
+        return not self._use_grpc and (self._ros_enabled or bool(self._ros_image_cameras))
 
     @cached_property
     def observation_features(self) -> dict[str, type | tuple]:
@@ -130,7 +150,10 @@ class CRPHumanoid(Robot):
             return False
         if self.cameras and not all(cam.is_connected for cam in self.cameras.values()):
             return False
-        if self._needs_ros_node and not self._ros.is_alive:
+        if self._use_grpc:
+            if self._rpc is None or not self._rpc.is_connected:
+                return False
+        elif self._needs_ros_node and not self._ros.is_alive:
             return False
         return True
 
@@ -166,6 +189,36 @@ class CRPHumanoid(Robot):
             for i, key in enumerate(self._hand_obs_keys):
                 if i < n:
                     self._last_hand_positions[key] = float(fingerpos[i])
+
+    def _connect_grpc(self) -> None:
+        from ._robot_rpc import Robot2204
+
+        self._rpc = Robot2204(
+            server_addr=self.config.grpc_server,
+            stream_rate_hz=self.config.grpc_stream_rate_hz,
+        )
+        self._rpc.connect(timeout_sec=self.config.grpc_connect_timeout_sec)
+        logger.info("%s connected via gRPC to %s", self, self.config.grpc_server)
+
+    def _disconnect_grpc(self) -> None:
+        if self._rpc is not None:
+            self._rpc.disconnect()
+            self._rpc = None
+
+    def _sync_state_from_grpc(self) -> None:
+        if self._rpc is None:
+            return
+        motor = self._rpc.get_multi_motor_state_detail()
+        hand = self._rpc.get_skillful_hand_state_detail()
+        with self._state_lock:
+            if motor:
+                for state in motor["states"]:
+                    stem = motor_stem_for_id(int(state["motor_id"]), self.config.ros_joint_names)
+                    key = f"{stem}.pos"
+                    if key in self._last_motor_positions:
+                        self._last_motor_positions[key] = float(state["position"])
+            if hand.get("fingerpos"):
+                self._update_hand_state_from_fingerpos(hand["fingerpos"])
 
     def _init_ros_node(self) -> None:
         if not self._needs_ros_node:
@@ -276,32 +329,146 @@ class CRPHumanoid(Robot):
         keys = hand_side_keys(side, self.config.hand_fingers_per_side)
         return {key: float(targets[i]) for i, key in enumerate(keys)}
 
+    def _publish_motor_command_grpc(
+        self, action: dict[str, float], fallback: dict[str, float]
+    ) -> dict[str, float]:
+        if self._rpc is None:
+            return {}
+
+        pairs = motor_targets_from_action(
+            action, self._motor_stems, self.config.ros_joint_names, fallback
+        )
+        if not pairs:
+            return {}
+
+        motor_ids = [motor_id for motor_id, _ in pairs]
+        targets = [target for _, target in pairs]
+        self._rpc.send_motor_command(
+            motor_ids=motor_ids,
+            targets=targets,
+            control_mode=int(self.config.motor_control_mode),
+        )
+
+        sent: dict[str, float] = {}
+        for motor_id, target in pairs:
+            stem = motor_stem_for_id(motor_id, self.config.ros_joint_names)
+            sent[f"{stem}.pos"] = float(target)
+        return sent
+
+    def _publish_hand_command_grpc(
+        self,
+        action: dict[str, float],
+        fallback: dict[str, float],
+        side: str,
+        hand_id: int,
+    ) -> dict[str, float]:
+        if self._rpc is None:
+            return {}
+        if not hand_side_present_in_action(action, side, self.config.hand_fingers_per_side):
+            return {}
+
+        targets = hand_targets_from_action(
+            action, side, self.config.hand_fingers_per_side, fallback
+        )
+        self._rpc.send_skillful_hand_command(
+            hand_id=hand_id,
+            multfingercw=int(self.config.skillful_hand_multfingercw),
+            fingerpara1=[float(v) for v in targets],
+        )
+
+        keys = hand_side_keys(side, self.config.hand_fingers_per_side)
+        return {key: float(targets[i]) for i, key in enumerate(keys)}
+
+    def _release_cameras(self) -> None:
+        for cam in self.cameras.values():
+            if cam.is_connected:
+                cam.disconnect()
+
     def connect(self, calibrate: bool = True) -> None:
         if self.is_connected:
             raise DeviceAlreadyConnectedError(f"{self} already connected")
-        if self._needs_ros_node:
+        if self._use_grpc:
+            self._connect_grpc()
+        elif self._needs_ros_node:
             self._init_ros_node()
             if self._ros.is_alive:
                 for cam in self._ros_image_cameras:
                     cam.attach_ros_node(self._ros.node)
-        for cam in self.cameras.values():
-            cam.connect()
+        try:
+            for cam in self.cameras.values():
+                cam.connect()
+        except Exception:
+            self._release_cameras()
+            raise
+        if self.cameras and self.config.camera_parallel_read:
+            self._camera_read_pool = ThreadPoolExecutor(
+                max_workers=len(self.cameras),
+                thread_name_prefix=f"{self.name}-cam-read",
+            )
         self._connected = True
         logger.info("%s connected.", self)
 
     def disconnect(self) -> None:
         if not self._connected:
             raise DeviceNotConnectedError(f"{self} is not connected.")
-        for cam in self.cameras.values():
-            if cam.is_connected:
-                cam.disconnect()
-        self._shutdown_ros_node()
+        if self._camera_read_pool is not None:
+            self._camera_read_pool.shutdown(wait=True, cancel_futures=True)
+            self._camera_read_pool = None
+        self._release_cameras()
+        if self._use_grpc:
+            self._disconnect_grpc()
+        else:
+            self._shutdown_ros_node()
         self._connected = False
         logger.info("%s disconnected.", self)
+
+    def _camera_read_max_age_ms(self) -> int:
+        if self.config.camera_read_max_age_ms is not None:
+            return int(self.config.camera_read_max_age_ms)
+        fps_values = [int(cam.fps) for cam in self.cameras.values() if cam.fps]
+        target_fps = min(fps_values) if fps_values else 30
+        return max(int(2000 / target_fps), 33)
+
+    def _read_camera_latest(self, cam_key: str, cam: Any, max_age_ms: int) -> tuple[str, Any]:
+        n_retries = int(self.config.camera_async_read_retries)
+        last_error: Exception | None = None
+        for attempt in range(n_retries + 1):
+            try:
+                return cam_key, cam.read_latest(max_age_ms=max_age_ms)
+            except (TimeoutError, RuntimeError) as exc:
+                last_error = exc
+                if attempt >= n_retries:
+                    raise
+                time.sleep(0.005)
+        raise RuntimeError(f"Failed to read camera {cam_key}") from last_error
+
+    def _read_all_camera_frames(self, max_age_ms: int) -> dict[str, Any]:
+        if not self.cameras:
+            return {}
+
+        if self.config.camera_parallel_read and len(self.cameras) > 1 and self._camera_read_pool is not None:
+            frames: dict[str, Any] = {}
+            futures = [
+                self._camera_read_pool.submit(self._read_camera_latest, cam_key, cam, max_age_ms)
+                for cam_key, cam in self.cameras.items()
+            ]
+            for future in as_completed(futures):
+                cam_key, frame = future.result()
+                frames[cam_key] = frame
+            return frames
+
+        frames = {}
+        for cam_key, cam in self.cameras.items():
+            _, frame = self._read_camera_latest(cam_key, cam, max_age_ms)
+            frames[cam_key] = frame
+        return frames
 
     def get_observation(self, include_images: bool = True) -> RobotObservation:
         if not self.is_connected:
             raise DeviceNotConnectedError(f"{self} is not connected.")
+
+        if self._use_grpc:
+            self._sync_state_from_grpc()
 
         with self._state_lock:
             obs_dict: dict[str, Any] = {
@@ -315,17 +482,9 @@ class CRPHumanoid(Robot):
                 "%s: no ROS feedback topics — joint/hand observations stay at zero.", self
             )
 
-        if include_images:
-            n_retries = int(self.config.camera_async_read_retries)
-            for cam_key, cam in self.cameras.items():
-                for attempt in range(n_retries + 1):
-                    try:
-                        obs_dict[cam_key] = cam.read()
-                        break
-                    except RuntimeError:
-                        if attempt >= n_retries:
-                            raise
-                        time.sleep(0.005)
+        if include_images and self.cameras:
+            max_age_ms = self._camera_read_max_age_ms()
+            obs_dict.update(self._read_all_camera_frames(max_age_ms))
 
         return obs_dict
 
@@ -340,13 +499,14 @@ class CRPHumanoid(Robot):
         fallback = self._state_fallback()
         sent: dict[str, float] = {}
 
-        sent.update(self._publish_motor_command(action, fallback))
-        sent.update(
-            self._publish_hand_command(action, fallback, "l", SKILLFUL_HAND_L)
-        )
-        sent.update(
-            self._publish_hand_command(action, fallback, "r", SKILLFUL_HAND_R)
-        )
+        if self._use_grpc:
+            sent.update(self._publish_motor_command_grpc(action, fallback))
+            sent.update(self._publish_hand_command_grpc(action, fallback, "l", SKILLFUL_HAND_L))
+            sent.update(self._publish_hand_command_grpc(action, fallback, "r", SKILLFUL_HAND_R))
+        else:
+            sent.update(self._publish_motor_command(action, fallback))
+            sent.update(self._publish_hand_command(action, fallback, "l", SKILLFUL_HAND_L))
+            sent.update(self._publish_hand_command(action, fallback, "r", SKILLFUL_HAND_R))
 
         for key, value in action.items():
             if key not in sent and isinstance(value, (int, float)):

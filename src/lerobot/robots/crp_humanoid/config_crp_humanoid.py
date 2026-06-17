@@ -38,10 +38,16 @@ def _default_crp_humanoid_cameras() -> dict[str, CameraConfig]:
 @RobotConfig.register_subclass("crp_humanoid")
 @dataclass
 class CRPHumanoidConfig(RobotConfig):
-    """Configuration for the CRP humanoid (ROS feedback + optional command publishing)."""
+    """Configuration for the CRP humanoid (ROS or gRPC feedback + command publishing)."""
 
-    # Unused for ROS-only hardware; kept for CLI compatibility with other robots.
+    # Unused for ROS/gRPC hardware; kept for CLI compatibility with other robots.
     port: str = "ros"
+
+    # ``ros``: local rclpy subscribe/publish. ``grpc``: 2204 ros2_grpc_bridge (no ROS on 2404).
+    transport: str = "ros"
+    grpc_server: str = "192.168.15.100:50051"
+    grpc_stream_rate_hz: float = 100.0
+    grpc_connect_timeout_sec: float = 10.0
 
     cameras: dict[str, CameraConfig] = field(default_factory=_default_crp_humanoid_cameras)
 
@@ -66,3 +72,11 @@ class CRPHumanoidConfig(RobotConfig):
     ros_namespace: str = ""
 
     camera_async_read_retries: int = 2
+    # Max age for ``read_latest`` when polling cameras in ``get_observation``.
+    # Default: two frame periods of the slowest configured camera FPS (min 33 ms).
+    camera_read_max_age_ms: int | None = None
+    camera_parallel_read: bool = True
+
+    def __post_init__(self) -> None:
+        if self.transport not in ("ros", "grpc"):
+            raise ValueError(f"transport must be 'ros' or 'grpc', got {self.transport!r}")
