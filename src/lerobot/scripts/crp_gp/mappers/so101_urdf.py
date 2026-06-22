@@ -36,7 +36,7 @@ SO101_ARM_MOTOR_NAMES: tuple[str, ...] = (
     "wrist_roll",
 )
 
-DEFAULT_Z_FLOOR_MM = 40.0
+DEFAULT_Z_FLOOR_MM = 42.0
 DEFAULT_Z_SCALE = 2.0
 
 

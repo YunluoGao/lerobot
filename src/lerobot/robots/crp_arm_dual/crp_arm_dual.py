@@ -129,7 +129,7 @@ class CRPArmDual(Robot):
             time.sleep(settle)
 
         if not hasattr(crp, "connect_second"):
-            try:
+            try:act
                 crp.disconnect()
             except Exception:
                 pass

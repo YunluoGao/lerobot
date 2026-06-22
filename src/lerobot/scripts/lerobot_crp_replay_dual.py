@@ -92,7 +92,7 @@ class ReplayDualCRPConfig:
     gp_lock_on_exit: bool = True
     gp_lock_on_start: bool = False
     right_joint_backend: str = "auto"
-    gp_align_delay_s: float = 0.0
+    gp_align_delay_s: float = 5.0
     play_sounds: bool = True
 
 

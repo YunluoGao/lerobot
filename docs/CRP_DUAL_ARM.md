@@ -35,23 +35,49 @@ lerobot-find-cameras
 # 遥操
 lerobot-crp-tele-dual
 
-# 录制
+# 录制（``--dataset.single_task`` 必写）
 lerobot-crp-record-dual \
-  --dataset.repo_id=user/20260617_gyl_1 \
-  --dataset.num_episodes=5
+  --dataset.repo_id=user/20260622_wy_try \
+  --dataset.single_task=rotation \
+  --dataset.episode_time_s=300 \
+  --dataset.reset_time_s=10 \
+  --dataset.num_episodes=10 \
+  --resume=false \
+  --gp_align_delay_s=5
+
+# 续录
+lerobot-crp-record-dual \
+  --dataset.repo_id=user/20260622_wy_1 \
+  --dataset.root=/home/crp/.cache/huggingface/lerobot/user/20260622_wy_1 \
+  --dataset.single_task=rotation \
+  --dataset.episode_time_s=300 \
+  --dataset.reset_time_s=20 \
+  --dataset.num_episodes=3 \
+  --resume=true \
+  --gp_align_delay_s=5
 
 # 离线看数据
-lerobot-dataset-viz --repo-id user/20260617_gyl_1 --episode-index 0
+lerobot-dataset-viz --repo-id user/20260622_wy_1 --episode-index 0
+
+# 查看文件夹中数据组数
+grep -E 'total_episodes' \
+  ~/.cache/huggingface/lerobot/user/20260618_gyl_1/meta/info.json
+
+# 合并数据集
+lerobot-edit-dataset \
+  --new_repo_id=user/20260618_gyl_merged \
+  --operation.type=merge \
+  --operation.repo_ids="['user/20260618_gyl_1', 'user/20260618_gyl_2', 'user/20260618_gyl_3']"
 
 # 训练
 pip install -e ".[training]"
 lerobot-train \
   --policy.type=act \
-  --dataset.repo_id=user/20260617_gyl_merged \
-  --output_dir=outputs/train/act_20260617_gyl \
-  --job_name=act_20260617_gyl \
+  --dataset.repo_id=user/20260618_gyl_1 \
+  --output_dir=outputs/train/act_20260618_gyl \
+  --job_name=act_20260618_gyl \
   --policy.device=cuda \
-  --steps=30000 \
+  --steps=50000 \
   --batch_size=4 \
   --eval.n_episodes=0 \
   --wandb.enable=false \
@@ -59,18 +85,23 @@ lerobot-train \
 
 # GJ 回放
 lerobot-crp-replay-dual \
-  --dataset.repo_id=user/20260617_gyl_merged \
-  --dataset.episode=0
+  --dataset.repo_id=user/20260618_gyl_1 \
+  --dataset.episode=0 \
+  --max_joint_delta_deg=5 \
+  --speed_ratio=20 \
+  --gp_align_delay_s=5
 
 # 策略部署
 lerobot-crp-deploy-dual \
-  --policy.path=outputs/train/act_20260617_gyl/checkpoints/last/pretrained_model \
-  --policy.n_action_steps=1 \
-  --fps=8 \
+  --policy.path=outputs/train/act_20260618_gyl/checkpoints/last/pretrained_model \
+  --policy.n_action_steps=100 \
+  --single_task=rotation \
+  --fps=16 \
   --duration_s=600 \
   --max_joint_delta_deg=10 \
   --speed_ratio=25 \
-  --play_sounds=false
+  --play_sounds=false \
+  --gp_align_delay_s=5
 ```
 
 改代码或首次克隆后刷新 CLI：`pip install -e ".[crp-dual-arm]"`
@@ -98,18 +129,20 @@ lerobot-crp-tele-dual \
   --left.wrist_flex_sign=0 \
   --left.wrist_roll_max_step_deg=12.0 \
   --left.wrist_flex_max_step_deg=12.0 \
-  --left.z_floor_mm=40.0 \
+  --left.z_floor_mm=42.0 \
   --left.z_scale=2.0 \
   --right.gp_index=20 \
   --right.wrist_roll_sign=-1.0 \
   --right.wrist_flex_sign=0 \
   --right.wrist_roll_max_step_deg=2.0 \
   --right.wrist_flex_max_step_deg=1.0 \
-  --right.z_floor_mm=40.0 \
+  --right.z_floor_mm=42.0 \
   --right.z_scale=2.0
 ```
 
 ### 录制 — 完整默认
+
+**必写：** `--dataset.single_task=...`（无默认值；与训练/部署时的任务描述保持一致）。
 
 ```bash
 lerobot-crp-record-dual \
@@ -153,7 +186,7 @@ lerobot-crp-replay-dual \
   --max_joint_delta_deg=5 \
   --speed_ratio=20 \
   --right_joint_backend=auto \
-  --gp_align_delay_s=0 \
+  --gp_align_delay_s=5 \
   --gp_lock_on_start=false \
   --gp_lock_on_exit=true \
   --play_sounds=true
@@ -225,10 +258,3 @@ conda activate lerobot_duo_arm
 pip install -e ".[crp-dual-arm]"
 pip install -e ".[training]"    # 仅训练时需要
 ```
-
----
-
-## 后续待办明细
-
-- [ ] 抓取成功检测
-- [ ] `CRPArmDual.send_action()` 供通用 replay/deploy

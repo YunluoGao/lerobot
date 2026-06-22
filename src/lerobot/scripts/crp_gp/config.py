@@ -116,7 +116,7 @@ class ArmGPConfig:
     wrist_flex_sign: float = 0.0
     wrist_roll_max_step_deg: float = 12.0
     wrist_flex_max_step_deg: float | None = 12.0
-    z_floor_mm: float = 40.0
+    z_floor_mm: float = 42.0
     z_scale: float = 2.0
 
 
@@ -181,7 +181,8 @@ class CrpDualDatasetRecordConfig(DatasetRecordConfig):
     """CRP dual record defaults (class fields so partial ``--dataset.*`` CLI keeps fps=16 etc.)."""
 
     repo_id: str = DEFAULT_DATASET_REPO_ID
-    single_task: str = "assemble"
+    # No default: pass ``--dataset.single_task=...`` on every ``lerobot-crp-record-dual`` invocation.
+    single_task: str = ""
     fps: int = 16
     episode_time_s: int | float = 300
     reset_time_s: int | float = 30
@@ -190,6 +191,13 @@ class CrpDualDatasetRecordConfig(DatasetRecordConfig):
     num_image_writer_processes: int = 0
     num_image_writer_threads_per_camera: int = 2
     camera_encoder: VideoEncoderConfig = field(default_factory=_default_camera_encoder)
+
+    def __post_init__(self) -> None:
+        if not (self.single_task and self.single_task.strip()):
+            raise ValueError(
+                "Missing required --dataset.single_task (e.g. --dataset.single_task=assemble). "
+                "Describe the task performed during recording; it is stored on every frame."
+            )
 
 
 @dataclass
