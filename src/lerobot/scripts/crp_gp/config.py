@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from lerobot.cameras import CameraConfig
 from lerobot.cameras.orbbec.configuration_orbbec import OrbbecCameraConfig
@@ -90,6 +90,10 @@ def _default_robot_for_teleop() -> CRPArmDualConfig:
     )
 
 
+def _default_robot_for_calib() -> CRPArmDualConfig:
+    return replace(_default_robot_for_teleop(), init_gj_on_connect=False)
+
+
 def _default_robot_for_record() -> CRPArmDualConfig:
     return CRPArmDualConfig(
         ip1="192.168.0.100",
@@ -148,6 +152,24 @@ class TeleoperateDualCRPConfig:
     gripper_ui_probe_hz: float = 1.0
     # Pause after servo enable before GP align/init (seconds); log countdown in terminal.
     gp_align_delay_s: float = 5.0
+    # When True, load ``left/right.z_floor_mm`` from ``HF_LEROBOT_CALIBRATION/crp_dual_z_floor.json``.
+    use_z_floor_calib: bool = True
+
+
+@dataclass
+class CalibrateZDualConfig:
+    """Z-floor calibration: short teleop + single TCP sample per arm."""
+
+    teleop: BiSOLeaderConfig = field(default_factory=_default_teleop)
+    robot: CRPArmDualConfig = field(default_factory=_default_robot_for_calib)
+    left: ArmGPConfig = field(default_factory=ArmGPConfig)
+    right: RightArmGPConfig = field(default_factory=RightArmGPConfig)
+    fps: int = 80
+    gp_position_step_mm: float = 80.0
+    gp_send_fps: int = 50
+    gp_align_delay_s: float = 5.0
+    calib_z_floor_mm: float = 0.0
+    calib_z_scale: float = 1.0
 
 
 @dataclass
@@ -220,6 +242,7 @@ class RecordDualCRPConfig:
     display_data: bool = False
     play_sounds: bool = True
     resume: bool = False
+    use_z_floor_calib: bool = True
 
 
 def teleop_cfg_from_record(record_cfg: RecordDualCRPConfig) -> TeleoperateDualCRPConfig:
@@ -237,5 +260,34 @@ def teleop_cfg_from_record(record_cfg: RecordDualCRPConfig) -> TeleoperateDualCR
         gripper_ui_probe=record_cfg.gripper_ui_probe,
         gripper_ui_probe_hz=record_cfg.gripper_ui_probe_hz,
         gp_align_delay_s=record_cfg.gp_align_delay_s,
+        use_z_floor_calib=record_cfg.use_z_floor_calib,
+    )
+
+
+def teleop_cfg_for_calib(calib_cfg: CalibrateZDualConfig) -> TeleoperateDualCRPConfig:
+    """Build teleop loop config for Z-floor calibration (relaxed z_floor, no calib file load)."""
+    left = replace(
+        calib_cfg.left,
+        z_floor_mm=float(calib_cfg.calib_z_floor_mm),
+        z_scale=float(calib_cfg.calib_z_scale),
+    )
+    right = replace(
+        calib_cfg.right,
+        z_floor_mm=float(calib_cfg.calib_z_floor_mm),
+        z_scale=float(calib_cfg.calib_z_scale),
+    )
+    robot = replace(calib_cfg.robot, cameras={}, init_gj_on_connect=False)
+    return TeleoperateDualCRPConfig(
+        teleop=calib_cfg.teleop,
+        robot=robot,
+        left=left,
+        right=right,
+        fps=calib_cfg.fps,
+        gp_position_step_mm=calib_cfg.gp_position_step_mm,
+        gp_send_fps=calib_cfg.gp_send_fps,
+        gripper_send_fps=0,
+        gripper_ui_probe=False,
+        gp_align_delay_s=calib_cfg.gp_align_delay_s,
+        use_z_floor_calib=False,
     )
 

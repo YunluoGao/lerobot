@@ -33,6 +33,7 @@ from lerobot.scripts.crp_gp.config import TeleoperateDualCRPConfig
 from lerobot.scripts.crp_gp.loop import TARGET_FRAME_NAME, lock_gps_to_current_tcp, teleop_loop_crp_dual
 from lerobot.scripts.crp_gp.mappers.so101_urdf import SO101_ARM_MOTOR_NAMES, resolve_so101_urdf_path
 from lerobot.scripts.crp_gp.ui_probe import GripperUiProbeManager, apply_ui_probe_connect_policy
+from lerobot.scripts.crp_gp.z_floor_calib import apply_z_floor_calib
 from lerobot.teleoperators import make_teleoperator_from_config
 from lerobot.robots.crp_arm_dual.sdk import exit_process_after_dual_disconnect
 from lerobot.utils.import_utils import register_third_party_plugins
@@ -44,6 +45,7 @@ logger = logging.getLogger(__name__)
 @parser.wrap()
 def teleoperate_dual(cfg: TeleoperateDualCRPConfig) -> None:
     init_logging()
+    apply_z_floor_calib(cfg)
     logger.info(pformat(asdict(cfg)))
 
     teleop = make_teleoperator_from_config(cfg.teleop)

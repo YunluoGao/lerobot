@@ -51,6 +51,7 @@ from lerobot.scripts.crp_gp.loop import (
     prepare_dual_gp_session,
 )
 from lerobot.scripts.crp_gp.mappers.so101_urdf import SO101_ARM_MOTOR_NAMES, resolve_so101_urdf_path
+from lerobot.scripts.crp_gp.z_floor_calib import apply_z_floor_calib
 from lerobot.scripts.crp_gp.record_utils import (
     assert_local_dataset_for_resume,
     crp_dual_hw_action_features,
@@ -96,6 +97,7 @@ def _build_dataset_features(robot: CRPArmDual, *, use_videos: bool) -> dict:
 @parser.wrap()
 def record_dual_crp(cfg: RecordDualCRPConfig) -> LeRobotDataset:
     init_logging()
+    apply_z_floor_calib(cfg)
     logger.info(pformat(asdict(cfg)))
 
     if cfg.display_data:

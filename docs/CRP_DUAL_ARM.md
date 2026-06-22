@@ -32,55 +32,62 @@ sudo chmod 666 /dev/ttyACM*
 # 相机自检（可选；多台 Orbbec 或排查时用）
 lerobot-find-cameras
 
+# Z 下限标定（SO101 遥操摆位，l/r 单次采样）
+lerobot-crp-calibrate-z-dual \
+  --calib_z_floor_mm=42 \
+  --calib_z_scale=1.0 \
+  --gp_align_delay_s=5
+
 # 遥操
 lerobot-crp-tele-dual
 
 # 录制（``--dataset.single_task`` 必写）
 lerobot-crp-record-dual \
-  --dataset.repo_id=user/20260622_wy_try \
+  --dataset.repo_id=user/20260622_gyl_1 \
   --dataset.single_task=rotation \
   --dataset.episode_time_s=300 \
-  --dataset.reset_time_s=10 \
+  --dataset.reset_time_s=20 \
   --dataset.num_episodes=10 \
   --resume=false \
   --gp_align_delay_s=5
 
 # 续录
 lerobot-crp-record-dual \
-  --dataset.repo_id=user/20260622_wy_1 \
-  --dataset.root=/home/crp/.cache/huggingface/lerobot/user/20260622_wy_1 \
+  --dataset.repo_id=user/20260622_gyl_1 \
+  --dataset.root=/home/crp/.cache/huggingface/lerobot/user/20260622_gyl_1 \
   --dataset.single_task=rotation \
   --dataset.episode_time_s=300 \
-  --dataset.reset_time_s=20 \
-  --dataset.num_episodes=3 \
+  --dataset.reset_time_s=10 \
+  --dataset.num_episodes=7 \
   --resume=true \
   --gp_align_delay_s=5
 
 # 离线看数据
-lerobot-dataset-viz --repo-id user/20260622_wy_1 --episode-index 0
+lerobot-dataset-viz --repo-id user/20260622_gyl_1 --episode-index 18
 
 # 查看文件夹中数据组数
 grep -E 'total_episodes' \
-  ~/.cache/huggingface/lerobot/user/20260618_gyl_1/meta/info.json
+  ~/.cache/huggingface/lerobot/user/20260622_gyl_1/meta/info.json
 
 # 合并数据集
 lerobot-edit-dataset \
-  --new_repo_id=user/20260618_gyl_merged \
+  --new_repo_id=user/20260622_gyl_merged \
   --operation.type=merge \
-  --operation.repo_ids="['user/20260618_gyl_1', 'user/20260618_gyl_2', 'user/20260618_gyl_3']"
+  --operation.repo_ids="['user/20260618_gyl_1', 'user/20260622_gyl_1']"
 
 # 训练
 pip install -e ".[training]"
 lerobot-train \
   --policy.type=act \
-  --dataset.repo_id=user/20260618_gyl_1 \
-  --output_dir=outputs/train/act_20260618_gyl \
-  --job_name=act_20260618_gyl \
+  --dataset.repo_id=user/20260622_gyl_merged \
+  --output_dir=outputs/train/act_20260622_gyl \
+  --job_name=act_20260622_gyl \
   --policy.device=cuda \
-  --steps=50000 \
-  --batch_size=4 \
+  --steps=100000 \
+  --batch_size=16 \
   --eval.n_episodes=0 \
-  --wandb.enable=false \
+  --wandb.enable=true \
+  --wandb.mode=offline \
   --policy.push_to_hub=false
 
 # GJ 回放
@@ -112,6 +119,8 @@ lerobot-crp-deploy-dual \
 
 ### 遥操作 — 完整默认
 
+若已运行过 Z 标定，启动时会从 `crp_dual_z_floor.json` 自动加载 `left/right.z_floor_mm`（`--use_z_floor_calib=true`，默认开启）。下列 `--left.z_floor_mm` / `--right.z_floor_mm` 仅在未标定或加 `--use_z_floor_calib=false` 时生效。
+
 ```bash
 lerobot-crp-tele-dual \
   --robot.ip1=192.168.0.100 \
@@ -124,6 +133,7 @@ lerobot-crp-tele-dual \
   --gripper_min_pos_delta=0.35 \
   --gripper_ui_probe=true \
   --gripper_ui_probe_hz=1.0 \
+  --use_z_floor_calib=true \
   --left.gp_index=10 \
   --left.wrist_roll_sign=-1.0 \
   --left.wrist_flex_sign=0 \
@@ -140,9 +150,32 @@ lerobot-crp-tele-dual \
   --right.z_scale=2.0
 ```
 
+### Z 下限标定 — 遥操单次采样
+
+标定阶段临时将软件 Z 下限设为 `0`（`--calib_z_floor_mm`），用主臂分别压左右从臂到最低安全位，**每臂按一次热键采样**。左右均采样后写入固定路径（默认 `~/.cache/huggingface/lerobot/calibration/crp_dual_z_floor.json`），**`z_floor_mm` = 采样 Z（无安全余量）**。
+
+```bash
+lerobot-crp-calibrate-z-dual \
+  --robot.ip1=192.168.0.100 \
+  --robot.ip2=192.168.0.101 \
+  --calib_z_floor_mm=0 \
+  --calib_z_scale=1.0 \
+  --gp_align_delay_s=5
+```
+
+**热键（保持本终端聚焦）：** `l` = 采样左臂 TCP Z（仅一次） · `r` = 采样右臂 · `q` = 结束并保存。
+
+**保存路径：** `~/.cache/huggingface/lerobot/calibration/crp_dual_z_floor.json`（可用环境变量 `HF_LEROBOT_CALIBRATION` 改目录）。
+
+**配置定义：** `CalibrateZDualConfig` 在 `src/lerobot/scripts/crp_gp/config.py`。
+
+之后直接运行 `lerobot-crp-tele-dual` / `lerobot-crp-record-dual` 会自动读取该文件。若要改用 CLI 参数或代码默认值，加 `--use_z_floor_calib=false`。
+
 ### 录制 — 完整默认
 
 **必写：** `--dataset.single_task=...`（无默认值；与训练/部署时的任务描述保持一致）。
+
+与遥操相同，默认 `--use_z_floor_calib=true`，从 `crp_dual_z_floor.json` 加载 `left/right.z_floor_mm`。
 
 ```bash
 lerobot-crp-record-dual \
@@ -164,6 +197,7 @@ lerobot-crp-record-dual \
   --gp_position_step_mm=80 \
   --gripper_ui_probe=true \
   --gripper_ui_probe_hz=1.0 \
+  --use_z_floor_calib=true \
   --display_data=false \
   --play_sounds=true
 ```
@@ -222,6 +256,7 @@ lerobot-crp-deploy-dual \
 
 ```bash
 lerobot-crp-tele-dual --help
+lerobot-crp-calibrate-z-dual --help
 lerobot-crp-record-dual --help
 lerobot-crp-replay-dual --help
 lerobot-crp-deploy-dual --help
@@ -231,6 +266,9 @@ lerobot-crp-deploy-dual --help
 
 | 路径 | 作用 |
 | ---- | ---- |
+| `src/lerobot/scripts/crp_gp/config.py` | 双臂 CRP 配置（含 `CalibrateZDualConfig`） |
+| `src/lerobot/scripts/crp_gp/z_floor_calib.py` | Z 标定 JSON 读写 |
+| `src/lerobot/scripts/lerobot_crp_calibrate_z_dual.py` | Z 下限标定 CLI |
 | `src/lerobot/scripts/lerobot_crp_tele_dual.py` | 遥操作 CLI |
 | `src/lerobot/scripts/lerobot_crp_record_dual.py` | 录制 CLI |
 | `src/lerobot/scripts/lerobot_crp_replay_dual.py` | 数据集 GJ 回放 CLI |
