@@ -78,7 +78,7 @@ lerobot-edit-dataset \
 # 训练
 pip install -e ".[training]"
 lerobot-train \
-  # --policy.type=smolvla \
+  # --policy.type=act \
   --policy.path=lerobot/smolvla_base \
   --dataset.repo_id=user/20260622_gyl_merged \
   --output_dir=outputs/train/smolvla_20260622_gyl \
@@ -90,6 +90,20 @@ lerobot-train \
   --wandb.enable=true \
   --wandb.mode=offline \
   --policy.push_to_hub=false
+
+lerobot-train \
+  --policy.path=lerobot/smolvla_base \
+  --dataset.repo_id=user/20260622_gyl_merged \
+  --output_dir=outputs/train/smolvla_20260622_gyl \
+  --job_name=smolvla_20260622_gyl \
+  --policy.device=cuda \
+  --steps=100000 \
+  --batch_size=16 \
+  --eval.n_episodes=0 \
+  --wandb.enable=true \
+  --wandb.mode=offline \
+  --policy.push_to_hub=false \
+  --rename_map='{"observation.images.top": "observation.images.camera1", "observation.images.left_wrist": "observation.images.camera2", "observation.images.right_wrist": "observation.images.camera3"}'
 
 # GJ 回放
 lerobot-crp-replay-dual \
