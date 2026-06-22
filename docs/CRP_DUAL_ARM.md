@@ -78,10 +78,11 @@ lerobot-edit-dataset \
 # 训练
 pip install -e ".[training]"
 lerobot-train \
-  --policy.type=act \
+  # --policy.type=smolvla \
+  --policy.path=lerobot/smolvla_base \
   --dataset.repo_id=user/20260622_gyl_merged \
-  --output_dir=outputs/train/act_20260622_gyl \
-  --job_name=act_20260622_gyl \
+  --output_dir=outputs/train/smolvla_20260622_gyl \
+  --job_name=smolvla_20260622_gyl \
   --policy.device=cuda \
   --steps=100000 \
   --batch_size=16 \

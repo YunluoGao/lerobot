@@ -27,7 +27,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from lerobot.robots.crp_arm_dual.crp_ui import (
-from lerobot.robots.crp_arm_dual.crp_ui import (
+    GRIPPER_UI_OPEN,
+    GRIPPER_UI_POSITION,
+    GRIPPER_UI_SPEED_OUT,
     GRIPPER_UI_TORQUE_OUT,
 )
 from lerobot.robots.crp_arm_dual.getui_probe.paths import DEFAULT_GETUI_PROBE_BINARY
