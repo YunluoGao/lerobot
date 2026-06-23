@@ -16,15 +16,17 @@
 
 from dataclasses import dataclass
 
-from lerobot.teleoperators.so_leader import SOLeaderConfig
-
 from ..config import TeleoperatorConfig
+from ..so_leader import SOLeaderConfig
 
 
 @TeleoperatorConfig.register_subclass("bi_so_leader")
-@dataclass
+@dataclass(kw_only=True)
 class BiSOLeaderConfig(TeleoperatorConfig):
     """Configuration class for Bi SO Leader teleoperators."""
 
     left_arm_config: SOLeaderConfig
     right_arm_config: SOLeaderConfig
+    # Per-arm calibration ids (same as legacy ``bi_so101_leader`` → ``1.json`` / ``2.json``).
+    left_leader_id: str = "1"
+    right_leader_id: str = "2"

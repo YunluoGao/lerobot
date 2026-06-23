@@ -1,0 +1,113 @@
+// robot_rpc.proto
+// 2204 工控机 (ROS2 Humble) <-> 2404 LeRobot venv 的 gRPC 接口定义
+// 消息字段与 ti5_interfaces 保持一致
+
+syntax = "proto3";
+
+package robot_rpc;
+
+// ===== 控制模式常量（对应 MotorCommand.msg / MotorState.msg）=====
+enum ControlMode {
+  CONTROL_MODE_UNKNOWN = 0;
+  CONTROL_MODE_POSITION = 1;
+  CONTROL_MODE_VELOCITY = 2;
+  CONTROL_MODE_TORQUE = 3;
+}
+
+// ===== 灵巧手 ID 常量（对应 SkillfulHandCommand.msg）=====
+enum SkillfulHandId {
+  SKILLFUL_HAND_UNKNOWN = 0;
+  SKILLFUL_HAND_R = 1;  // 右手
+  SKILLFUL_HAND_L = 2;  // 左手
+}
+
+// ===== 消息定义 =====
+
+// 对应 ti5_interfaces/msg/MotorCommand
+message MotorCommand {
+  uint32 control_mode = 1;       // ControlMode
+  repeated uint32 motor_ids = 2;
+  repeated float targets = 3;
+  int64 timestamp_ns = 4;        // 桥接节点填充（流式推送时）
+}
+
+// 对应 ti5_interfaces/msg/MotorState
+message MotorState {
+  uint32 motor_id = 1;
+  float position = 2;
+  int32 current = 3;
+  float speed = 4;
+  float torque = 5;
+  int32 error_code = 6;
+  uint32 control_mode = 7;       // ControlMode
+}
+
+// 对应 ti5_interfaces/msg/MultiMotorState
+message MultiMotorState {
+  int32 device_ind = 1;          // 0=单CAN设备, 1=双CAN设备
+  int32 can_ind = 2;             // 0=通道1, 1=通道2
+  uint32 num_of_actuator = 3;
+  repeated MotorState states = 4;
+  int64 timestamp_ns = 5;        // 桥接节点填充，用于训练数据时间对齐
+}
+
+// 对应 ti5_interfaces/msg/SkillfulHandCommand
+message SkillfulHandCommand {
+  uint32 control_skillful_hand_id = 1;  // SkillfulHandId
+  uint32 multfingercw = 2;
+  repeated float fingerpara1 = 3;
+  repeated uint32 fingerpara2 = 4;
+  int64 timestamp_ns = 5;        // 桥接节点填充（流式推送时）
+}
+
+// 对应 ti5_interfaces/msg/JointSkillfulHandState
+// ROS2 topic: /position_control/path_skillfulHand_point
+message JointSkillfulHandState {
+  repeated float fingerpos = 1;      // 当前位置（rad），与 robot_bridge ti5_interfaces 一致
+  repeated float fingerspd = 2;      // 当前速度（rad/s）
+  repeated int32 fingercur = 3;      // 当前电流
+  repeated int32 fingerstatus = 4;   // 当前状态
+  int64 timestamp_ns = 5;
+}
+
+message EmergencyStopRequest {
+  bool trigger = 1;              // true=触发急停, false=解除急停
+}
+
+message CommandResponse {
+  bool success = 1;
+  string message = 2;
+}
+
+message StreamRequest {
+  double rate_hz = 1;              // 期望推送频率，默认 100.0
+}
+
+message Empty {}
+
+// ===== gRPC 服务 =====
+service RobotControl {
+  // 2404 -> 2204：发送电机命令
+  rpc SendMotorCommand(MotorCommand) returns (CommandResponse);
+
+  // 2404 -> 2204：发送灵巧手命令
+  rpc SendSkillfulHandCommand(SkillfulHandCommand) returns (CommandResponse);
+
+  // 2404 -> 2204：急停控制
+  rpc EmergencyStop(EmergencyStopRequest) returns (CommandResponse);
+
+  // 2204 -> 2404：持续推送电机状态（Server Streaming）
+  rpc StreamMotorState(StreamRequest) returns (stream MultiMotorState);
+
+  // 2204 -> 2404：持续推送灵巧手状态（Server Streaming）
+  rpc StreamSkillfulHandState(StreamRequest) returns (stream JointSkillfulHandState);
+
+  // 2204 -> 2404：持续推送电机命令（外骨骼等节点发布到 /motor_command）
+  rpc StreamMotorCommand(StreamRequest) returns (stream MotorCommand);
+
+  // 2204 -> 2404：持续推送灵巧手命令（外骨骼等节点发布到 /skillfulHand_command）
+  rpc StreamSkillfulHandCommand(StreamRequest) returns (stream SkillfulHandCommand);
+
+  // 健康检查
+  rpc HealthCheck(Empty) returns (CommandResponse);
+}
