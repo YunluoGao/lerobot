@@ -137,6 +137,11 @@ lerobot-crp-deploy-dual \
 
 # 查看loss曲线（loss_curve.png + loss_history.csv）
 python scripts/plot_wandb_offline.py outputs/train/smolvla_20260623_gyl/wandb/latest-run
+
+# git
+git add.
+git commit -m "Modify"
+git push origin feature/crp-dual-arm
 ```
 
 改代码或首次克隆后刷新 CLI：`pip install -e ".[crp-dual-arm]"`
