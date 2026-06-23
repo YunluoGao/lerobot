@@ -116,7 +116,7 @@ class DeployDualCRPConfig:
 @parser.wrap()
 def deploy_dual_crp(cfg: DeployDualCRPConfig) -> None:
     init_logging()
-    logger.info(pformat(asdict(cfg)))
+    logger.debug(pformat(asdict(cfg)))
 
     assert cfg.policy is not None and cfg.policy.pretrained_path is not None
 
@@ -160,7 +160,6 @@ def deploy_dual_crp(cfg: DeployDualCRPConfig) -> None:
         crp = robot.crp_arm_robot
         if cfg.speed_ratio is not None and hasattr(crp, "set_speed_ratio"):
             crp.set_speed_ratio(int(cfg.speed_ratio))
-            logger.info("speed_ratio set to %s", cfg.speed_ratio)
 
         log_say("CRP dual policy deploy: press START on teach pendants during countdown.", cfg.play_sounds)
         listener, events = init_keyboard_listener()

@@ -71,9 +71,10 @@ def load_policy_bundle(
 
     rename_map = rename_map or {}
     ds_meta = training_dataset_meta(str(policy_cfg.pretrained_path))
-    validate_visual_features_consistency(
-        policy_cfg, dataset_to_policy_features(ds_meta.features)
-    )
+    if not rename_map:
+        validate_visual_features_consistency(
+            policy_cfg, dataset_to_policy_features(ds_meta.features)
+        )
 
     policy = make_policy(policy_cfg, ds_meta=ds_meta, rename_map=rename_map)
     preprocessor, postprocessor = make_pre_post_processors(
@@ -121,9 +122,6 @@ def run_policy_deploy_crp_dual(
     ticks = 0
     stationary_warned = False
     motion_check_after = max(int(fps * 3), 1)
-    log_interval_s = max(1.0, interval_s * max(1, int(fps)))
-
-    next_log_t = start_t
     while True:
         if events is not None and events.get("exit_early"):
             logger.info("Exit requested (keyboard).")
@@ -175,24 +173,8 @@ def run_policy_deploy_crp_dual(
             )
             action_to_send = action_dict
 
-        sent = executor.send_action(action_to_send)
+        executor.send_action(action_to_send)
         ticks += 1
-
-        now = time.perf_counter()
-        if now >= next_log_t:
-            snap = read_dual_joint_snapshot(robot)
-            left_moved = max(abs(a - b) for a, b in zip(snap.left, start_joints.left, strict=True))
-            right_moved = max(
-                abs(a - b) for a, b in zip(snap.right, start_joints.right, strict=True)
-            )
-            logger.info(
-                "deploy tick=%d left Δmax=%.2f° right Δmax=%.2f° sent_keys=%d",
-                ticks,
-                left_moved,
-                right_moved,
-                len(sent),
-            )
-            next_log_t = now + log_interval_s
 
         if not stationary_warned and ticks >= motion_check_after:
             snap = read_dual_joint_snapshot(robot)
@@ -213,5 +195,6 @@ def run_policy_deploy_crp_dual(
         dt_s = time.perf_counter() - loop_t0
         precise_sleep(max(interval_s - dt_s, 0.0))
 
-    logger.info("Deploy finished: %d ticks.", ticks)
+    elapsed_s = time.perf_counter() - start_t
+    logger.info("Deploy finished after %.1fs.", elapsed_s)
     return DeployLoopResult(ticks=ticks, aborted=False)

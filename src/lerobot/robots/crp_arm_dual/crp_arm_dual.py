@@ -159,7 +159,7 @@ class CRPArmDual(Robot):
             raise RuntimeError("switch_work_mode(Auto) failed after dual connect.")
 
         if self.config.defer_servo_power_on:
-            logger.info(
+            logger.debug(
                 "%s deferring servo_power_on (UI probe subprocess will connect first).",
                 self,
             )
@@ -178,6 +178,7 @@ class CRPArmDual(Robot):
             for cam in self.cameras.values():
                 cam.connect()
                 connected_cams.append(cam)
+            logger.info("%d cameras OK", len(connected_cams))
         except Exception as exc:
             for cam in connected_cams:
                 try:
@@ -214,25 +215,21 @@ class CRPArmDual(Robot):
         ok_r = False
         with self._sdk_lock:
             if seed_left:
-                logger.info("%s GJ seed: reading left joints ...", self)
                 left_raw = crp.read_joints()
                 left = [float(left_raw[f"j{i}"]) for i in range(1, 7)]
                 left_mat = traj.init_matrix(left, gs)
-                logger.info("%s GJ seed: set_GJs(GJ%s) left ...", self, gj_l)
                 ok_l = bool(crp.set_GJs(gj_l, left_mat))
             else:
                 ok_l = True
 
             if seed_right:
                 try:
-                    logger.info("%s GJ seed: reading right joints ...", self)
                     right_raw = crp.read_joints_second()
                     if isinstance(right_raw, list):
                         right = [float(v) for v in right_raw[:6]]
                     else:
                         right = [float(right_raw[f"j{i}"]) for i in range(1, 7)]
                     right_mat = traj.init_matrix(right, gs)
-                    logger.info("%s GJ seed: set_GJs_second(GJ%s) right ...", self, gj_r)
                     ok_r = bool(crp.set_GJs_second(gj_r, right_mat))
                     if hasattr(crp, "is_connected_second") and callable(crp.is_connected_second):
                         if not crp.is_connected_second():
@@ -269,7 +266,7 @@ class CRPArmDual(Robot):
             if not self.crp_arm_robot.servo_power_on():
                 logger.warning("%s servo_power_on returned false during ensure.", self)
                 return
-        logger.info("%s servo power on (ensure).", self)
+        logger.debug("%s servo power on (ensure).", self)
 
     def is_servo_on(self) -> bool:
         """True when the controller reports servo enable (teach-pendant / SDK)."""

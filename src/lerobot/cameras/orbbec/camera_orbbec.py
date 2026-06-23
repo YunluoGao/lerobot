@@ -85,7 +85,7 @@ def _select_color_profile(
         for fmt in fmt_priority:
             try:
                 profile = profiles.get_video_stream_profile(width, height, fmt, fps)
-                logger.info(
+                logger.debug(
                     "Selected Orbbec color profile %dx%d@%d format=%s",
                     width,
                     height,
@@ -215,7 +215,7 @@ class OrbbecCamera(Camera):
                         f"{self} failed to capture frames during warmup ({warmup_duration_s:.1f}s)."
                     )
 
-        logger.info("%s connected (%dx%d @ %sfps).", self, self.capture_width, self.capture_height, self.fps)
+        logger.debug("%s connected (%dx%d @ %sfps).", self, self.capture_width, self.capture_height, self.fps)
 
     def _sync_capture_dimensions(self) -> None:
         if self._color_profile is None:

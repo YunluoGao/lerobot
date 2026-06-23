@@ -131,7 +131,7 @@ def _resolve_right_backend(robot: CRPArmDual, cfg: CrpDualGjExecutorConfig) -> R
 
     crp = robot.crp_arm_robot
     if hasattr(crp, "set_GJs_second"):
-        logger.info("Right arm: set_GJs_second (ip2).")
+        logger.debug("Right arm: set_GJs_second (ip2).")
         return RightJointBackend.SET_GJS_SECOND
     raise RuntimeError(
         "set_GJs_second missing on CrpRobotPy; rebuild from ~/python_C++/CrpRobotPy "
@@ -183,9 +183,9 @@ class CrpDualGjExecutor:
         self._last_lag_log_t = 0.0
 
         if self._right_backend is RightJointBackend.SET_GJS_SECOND:
-            logger.info("Right arm joint path: set_GJs_second (ip2).")
+            logger.debug("Right arm joint path: set_GJs_second (ip2).")
         else:
-            logger.info("Right arm joint backend: %s", self._right_backend.value)
+            logger.debug("Right arm joint backend: %s", self._right_backend.value)
 
     def _plan_joint_commands(
         self, action: dict[str, float], snapshot: JointSnapshot
@@ -225,14 +225,7 @@ class CrpDualGjExecutor:
         ensure_gj_replay_ready(self._robot, delay_s=self._cfg.gp_align_delay_s)
         tele_cfg = _tele_cfg_for_gj_lock(self._robot, self._cfg)
         lock_gps_to_current_tcp(self._robot, tele_cfg)
-        logger.info("GP locked to current TCP before GJ replay (required for GJ motion on CRP).")
         snap = read_dual_joint_snapshot(self._robot)
-        logger.info(
-            "GJ init: left=GJ%s right=GJ%s (%s)",
-            self._cfg.gj_register_left,
-            self._cfg.gj_register_right,
-            self._right_backend.value,
-        )
         ok_left, ok_right, path = self._send_dual_gj(snap.left, snap.right)
         logger.info("GJ init left: ok=%s | right: ok=%s path=%s", ok_left, ok_right, path)
         self._gj_initialized = True

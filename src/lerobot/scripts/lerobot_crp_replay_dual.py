@@ -105,7 +105,7 @@ def _resolve_fps(dataset: LeRobotDataset, cfg_fps: float | None) -> float:
 @parser.wrap()
 def replay_dual_crp(cfg: ReplayDualCRPConfig) -> None:
     init_logging()
-    logger.info(pformat(asdict(cfg)))
+    logger.debug(pformat(asdict(cfg)))
 
     robot = make_robot_from_config(cfg.robot)
     if not isinstance(robot, CRPArmDual):
@@ -140,7 +140,6 @@ def replay_dual_crp(cfg: ReplayDualCRPConfig) -> None:
         crp = robot.crp_arm_robot
         if cfg.speed_ratio is not None and hasattr(crp, "set_speed_ratio"):
             crp.set_speed_ratio(int(cfg.speed_ratio))
-            logger.info("speed_ratio set to %s", cfg.speed_ratio)
 
         log_say(f"Replaying episode {cfg.dataset.episode}", cfg.play_sounds, blocking=True)
         result = replay_episode_crp_dual(

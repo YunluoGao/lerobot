@@ -98,7 +98,7 @@ def _build_dataset_features(robot: CRPArmDual, *, use_videos: bool) -> dict:
 def record_dual_crp(cfg: RecordDualCRPConfig) -> LeRobotDataset:
     init_logging()
     apply_z_floor_calib(cfg)
-    logger.info(pformat(asdict(cfg)))
+    logger.debug(pformat(asdict(cfg)))
 
     if cfg.display_data:
         init_rerun(session_name="recording")
@@ -244,9 +244,6 @@ def record_dual_crp(cfg: RecordDualCRPConfig) -> LeRobotDataset:
                     continue
 
                 log_say("Saving episode", cfg.play_sounds)
-                logger.info(
-                    "Saving episode (GP idle, CRP servo stays on; encoding may take a while)."
-                )
                 events["hotkeys_paused"] = True
                 try:
                     # Sequential video encoding: parallel ffmpeg workers often OOM with 2+ cameras.
@@ -254,15 +251,10 @@ def record_dual_crp(cfg: RecordDualCRPConfig) -> LeRobotDataset:
                 finally:
                     events["hotkeys_paused"] = False
                 recorded_episodes += 1
-                logger.info(
-                    "Episode saved (%d/%d). Press q in this terminal to stop all, "
-                    "or continue with next episode.",
-                    recorded_episodes,
-                    total,
-                )
+                logger.info("Episode saved (%d/%d).", recorded_episodes, total)
 
                 if events["stop_recording"]:
-                    logger.info(
+                    logger.debug(
                         "stop_recording was set during save; ending session after episode %d.",
                         recorded_episodes,
                     )

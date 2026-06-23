@@ -46,7 +46,7 @@ logger = logging.getLogger(__name__)
 def teleoperate_dual(cfg: TeleoperateDualCRPConfig) -> None:
     init_logging()
     apply_z_floor_calib(cfg)
-    logger.info(pformat(asdict(cfg)))
+    logger.debug(pformat(asdict(cfg)))
 
     teleop = make_teleoperator_from_config(cfg.teleop)
     robot = make_robot_from_config(cfg.robot)

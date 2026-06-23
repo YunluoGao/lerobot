@@ -162,7 +162,7 @@ class _SubprocessArmProbe:
             daemon=True,
         )
         self.reader_thread.start()
-        logger.info("UI probe started arm=%s ip=%s hz=%.2f", self.label, self.ip, hz)
+        logger.debug("UI probe started arm=%s ip=%s hz=%.2f", self.label, self.ip, hz)
 
     def stop(self, timeout_s: float = 3.0) -> None:
         self._stop_event.set()
@@ -234,7 +234,7 @@ class GripperUiProbeManager:
         try:
             arm.start(self._binary, self._cwd, hz=self.hz, indices=self.indices_arg)
         except OSError as exc:
-            logger.warning("UI probe failed to start arm=%s: %s", label, exc)
+            logger.error("UI probe failed to start arm=%s: %s", label, exc)
             return
         self._arms[label] = arm
 
@@ -265,7 +265,7 @@ class GripperUiProbeManager:
                 if self.latest(label) is not None:
                     pending.discard(label)
             if not pending:
-                logger.info("UI probe subprocess ready (%s)", ", ".join(labels))
+                logger.debug("UI probe subprocess ready (%s)", ", ".join(labels))
                 return True
             time.sleep(poll_s)
         logger.warning(

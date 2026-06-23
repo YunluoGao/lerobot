@@ -138,7 +138,7 @@ def _align_arms_at_start(
         dx, dy, dz = arm.gp_align.offset_xyz
         dist = math.hypot(dx, dy, dz)
         if dist > 5.0:
-            logger.info(
+            logger.debug(
                 "[%s] GP align offset vs leader FK: Δxyz=(%.0f, %.0f, %.0f) mm (%.0f mm)",
                 arm.label,
                 dx,
@@ -157,12 +157,6 @@ def wait_before_gj_replay(*, delay_s: float) -> None:
         )
         return
     total = int(math.ceil(delay_s))
-    logger.info(
-        "Countdown %ds: press green START on BOTH teach pendants (solid green = running). "
-        "GJ10/GJ20 must already be seeded by PC — if right program errors immediately, "
-        "STOP it and check logs for 'GJ seed ... right GJ20 ok=False'.",
-        total,
-    )
     deadline = time.perf_counter() + delay_s
     last_logged: int | None = total
     while True:
@@ -174,7 +168,7 @@ def wait_before_gj_replay(*, delay_s: float) -> None:
             logger.info("GJ replay in %ds...", secs)
             last_logged = secs
         time.sleep(min(0.2, remaining))
-    logger.info("Countdown done — PC will write new GJ target; keep teach programs RUNNING.")
+    logger.debug("Countdown done — PC will write new GJ target; keep teach programs RUNNING.")
 
 
 def ensure_gj_replay_ready(robot: CRPArmDual, *, delay_s: float) -> None:
@@ -207,10 +201,6 @@ def wait_before_gp_align(*, delay_s: float) -> None:
     if delay_s <= 0:
         return
     total = int(math.ceil(delay_s))
-    logger.info(
-        "Servo enabled; GP alignment in %ds (press green start on teach pendants if needed).",
-        total,
-    )
     deadline = time.perf_counter() + delay_s
     last_logged: int | None = total
     while True:
@@ -222,7 +212,7 @@ def wait_before_gp_align(*, delay_s: float) -> None:
             logger.info("GP alignment in %ds...", secs)
             last_logged = secs
         time.sleep(min(0.2, remaining))
-    logger.info("Starting GP alignment.")
+    logger.debug("Starting GP alignment.")
 
 
 def startup_dual_gp_teleop(
@@ -243,7 +233,7 @@ def startup_dual_gp_teleop(
         arm.gp_align.set_wrist_references(get_wrist_roll_deg(act), get_wrist_flex_deg(act))
         try:
             init_gp = _read_tcp(robot, arm.label)
-            logger.info(
+            logger.debug(
                 "[%s] GP init from current TCP (%.0f, %.0f, %.0f) — no leader jump",
                 arm.label,
                 init_gp[0],
@@ -289,7 +279,7 @@ def lock_gps_to_current_tcp(
         if not send_fn(gp_index, points):
             logger.warning("[%s] GP lock: set_GPs rejected by controller", label)
             continue
-        logger.info(
+        logger.debug(
             "[%s] GP locked to current TCP (%.0f, %.0f, %.0f)",
             label,
             gp6[0],
@@ -321,7 +311,7 @@ def prepare_dual_gp_session(
     if lock_gp:
         lock_gps_to_current_tcp(robot, cfg)
     else:
-        logger.info("Skipping GP TCP lock at session start (replay will align separately if needed).")
+        logger.debug("Skipping GP TCP lock at session start (replay will align separately if needed).")
 
 
 def align_dual_gp_for_episode(
@@ -343,7 +333,7 @@ def align_dual_gp_for_episode(
     if align_delay_s > 0:
         wait_before_gp_align(delay_s=align_delay_s)
     elif arms is not None:
-        logger.info("Episode GP realign (servo stays on, no align delay).")
+        logger.debug("Episode GP realign (servo stays on, no align delay).")
     arms, init_gps = startup_dual_gp_teleop(teleop, robot, kinematics, cfg, arms=arms)
     return arms, init_gps
 

@@ -250,12 +250,6 @@ def wait_reset_between_episodes(
     if reset_time_s <= 0:
         return ResetWaitResult()
 
-    logger.info(
-        "%s: GP idle for %.0fs (servo on; reposition scene). "
-        "← restarts countdown; → starts next take early. Countdown in last 10s.",
-        label,
-        reset_time_s,
-    )
     events["rerecord_episode"] = False
     deadline = time.perf_counter() + float(reset_time_s)
     last_countdown_logged: int | None = None
@@ -327,7 +321,7 @@ def record_loop_crp_dual(
     total_recorded_frames = 0
     disconnect_streak = [0]
 
-    logger.info(
+    logger.debug(
         "Recording at dataset.fps=%d; GP/UI50 control at %d Hz (mp4 duration = frames / %d)",
         cfg.dataset.fps,
         cfg.control_fps,

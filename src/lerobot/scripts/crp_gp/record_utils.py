@@ -79,12 +79,12 @@ def resolve_orbbec_top_camera(robot_cfg: CRPArmDualConfig) -> None:
 
     env_serial = os.environ.get("ORBBEC_SERIAL", "").strip()
     if env_serial and env_serial != top.serial_number:
-        logger.info("Orbbec top: ORBBEC_SERIAL override %r (configured %r)", env_serial, top.serial_number)
+        logger.debug("Orbbec top: ORBBEC_SERIAL override %r (configured %r)", env_serial, top.serial_number)
         top.serial_number = env_serial
     elif top.serial_number:
-        logger.info("Orbbec top: serial_number=%s", top.serial_number)
+        logger.debug("Orbbec top: serial_number=%s", top.serial_number)
     else:
-        logger.info("Orbbec top: first connected Orbbec device (serial_number empty)")
+        logger.debug("Orbbec top: first connected Orbbec device (serial_number empty)")
 
 
 def crp_dual_hw_observation_features(robot: CRPArmDual) -> dict[str, type | tuple]:

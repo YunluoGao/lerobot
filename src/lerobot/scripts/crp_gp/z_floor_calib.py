@@ -98,7 +98,7 @@ def apply_z_floor_calib(cfg: DualZFloorCfg, *, path: Path | None = None) -> bool
         return False
     cfg.left.z_floor_mm = data.left_z_floor_mm
     cfg.right.z_floor_mm = data.right_z_floor_mm
-    logger.info(
+    logger.debug(
         "Loaded Z floor from %s: left=%.1f mm, right=%.1f mm",
         calib_path,
         data.left_z_floor_mm,

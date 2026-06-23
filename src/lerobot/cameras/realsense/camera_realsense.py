@@ -203,7 +203,7 @@ class RealSenseCamera(Camera):
             if self.latest_color_frame is None or self.use_depth and self.latest_depth_frame is None:
                 raise ConnectionError(f"{self} failed to capture frames during warmup.")
 
-        logger.info(f"{self} connected.")
+        logger.debug(f"{self} connected.")
 
     @staticmethod
     def find_cameras() -> list[dict[str, Any]]:
