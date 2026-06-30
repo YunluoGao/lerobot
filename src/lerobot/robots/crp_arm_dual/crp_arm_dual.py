@@ -546,7 +546,7 @@ class CRPArmDual(Robot):
         self,
         *,
         speed: int = 255,
-        torque: int = 100,
+        torque: int = 150,
         acc: int = 255,
         dcc: int = 255,
     ) -> None:

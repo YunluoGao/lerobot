@@ -28,8 +28,8 @@ JOINT_POS_KEYS: tuple[str, ...] = tuple(
     f"{prefix}_j{i}.pos" for prefix in ("left", "right") for i in range(1, 7)
 )
 OBS_UI_KEYS: tuple[str, ...] = tuple(
-    f"{arm}_ui{idx}" for arm in ("left", "right") for idx in (56, 57, 58)
-)  # keep aligned with record_utils.UI_OBS_READ_SPEC
+    f"{arm}_ui{idx}" for arm in ("left", "right") for idx in (50, 57, 58)
+)  # keep aligned with record_utils.UI_OBS_READ_SPEC (UI50 open + UI57/58 feedback)
 ACTION_UI_KEYS: tuple[str, ...] = ("left_ui50", "right_ui50")
 
 

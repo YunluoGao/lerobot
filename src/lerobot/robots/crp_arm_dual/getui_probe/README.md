@@ -10,8 +10,8 @@
 | 场景 | 说明 |
 |------|------|
 | 遥操作 | `lerobot-crp-tele-dual` 默认 `--gripper_ui_probe=true`，心跳日志中的 `L_UI50` / `L_POSIT` 等 |
-| 录制 | UI56–58 写入数据集 `observation.state` |
-| 部署 | 策略观测中的夹爪 UI56–58（与训练一致） |
+| 录制 | UI50/57/58 写入数据集 `observation.state`（UI50=开合反馈，57/58=速度/力矩） |
+| 部署 | 策略观测中的夹爪 UI50/57/58（与训练一致） |
 
 | 项 | 说明 |
 |----|------|
@@ -27,7 +27,7 @@ bash src/lerobot/robots/crp_arm_dual/getui_probe/build.sh
 lerobot-crp-tele-dual
 ```
 
-关闭子进程读数（部署会回退 SDK `get_ui`；录制 UI56–58 可能为 0）：
+关闭子进程读数（部署会回退 SDK `get_ui`；录制 UI50/57/58 可能为 0）：
 
 ```bash
 lerobot-crp-tele-dual --gripper_ui_probe=false

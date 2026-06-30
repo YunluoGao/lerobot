@@ -54,6 +54,8 @@ class CrpDualGjExecutorConfig:
     max_joint_delta_deg: float | None = None
     right_joint_backend: RightJointBackend = RightJointBackend.AUTO
     gp_align_delay_s: float = 0.0
+    # Deploy-only: UI50 below this value is sent as 0 (fully closed). None = no remapping.
+    gripper_ui50_close_threshold: int | None = None
 
 
 def read_dual_joint_snapshot(robot: CRPArmDual) -> JointSnapshot:
@@ -158,11 +160,28 @@ def _send_right_joints(
     return ok, f"set_GJs_second(GJ{gj_register})"
 
 
-def _apply_action_ui50(robot: CRPArmDual, action: dict[str, float], sent: dict[str, float]) -> None:
+def clamp_gripper_ui50(raw: float, close_threshold: int | None = None) -> int:
+    """Map policy/dataset UI50 to CRP command (0 closed, 255 open).
+
+    When ``close_threshold`` is set, values strictly below it are sent as 0 (fully closed).
+    """
+    ui_val = int(round(float(raw)))
+    if close_threshold is not None and ui_val < close_threshold:
+        ui_val = 0
+    return int(max(0, min(255, ui_val)))
+
+
+def _apply_action_ui50(
+    robot: CRPArmDual,
+    action: dict[str, float],
+    sent: dict[str, float],
+    *,
+    close_threshold: int | None = None,
+) -> None:
     for key in ACTION_UI_KEYS:
         if key not in action:
             continue
-        ui_val = int(max(0, min(255, round(float(action[key])))))
+        ui_val = clamp_gripper_ui50(action[key], close_threshold)
         if key == "left_ui50":
             robot.set_gripper_open_first(ui_val)
         else:
@@ -186,6 +205,11 @@ class CrpDualGjExecutor:
             logger.debug("Right arm joint path: set_GJs_second (ip2).")
         else:
             logger.debug("Right arm joint backend: %s", self._right_backend.value)
+        if cfg.gripper_ui50_close_threshold is not None:
+            logger.info(
+                "UI50 close threshold: values < %d sent as 0 (fully closed).",
+                cfg.gripper_ui50_close_threshold,
+            )
 
     def _plan_joint_commands(
         self, action: dict[str, float], snapshot: JointSnapshot
@@ -245,7 +269,12 @@ class CrpDualGjExecutor:
                 path,
             )
 
-        _apply_action_ui50(self._robot, action, sent)
+        _apply_action_ui50(
+            self._robot,
+            action,
+            sent,
+            close_threshold=self._cfg.gripper_ui50_close_threshold,
+        )
 
         after = read_dual_joint_snapshot(self._robot)
         left_cmd_err = joint_tracking_error(after.left, left_cmd)

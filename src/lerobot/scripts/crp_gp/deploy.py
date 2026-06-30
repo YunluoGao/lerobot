@@ -23,7 +23,11 @@ from lerobot.scripts.crp_gp.action_executor import (
     read_dual_joint_snapshot,
     validate_dual_action_keys,
 )
-from lerobot.scripts.crp_gp.record_utils import read_deploy_observation
+from lerobot.scripts.crp_gp.record_utils import (
+    format_deploy_gripper_log_line,
+    read_deploy_observation,
+    read_gripper_ui56_ui58,
+)
 from lerobot.scripts.crp_gp.ui_probe import GripperUiProbeManager
 from lerobot.types import RobotAction, RobotObservation
 from lerobot.utils.constants import ACTION, OBS_STR
@@ -173,8 +177,10 @@ def run_policy_deploy_crp_dual(
             )
             action_to_send = action_dict
 
-        executor.send_action(action_to_send)
+        sent = executor.send_action(action_to_send)
         ticks += 1
+        gripper_fb = read_gripper_ui56_ui58(robot, ui_probe=ui_probe)
+        logger.info(format_deploy_gripper_log_line(tick=ticks, sent=sent, feedback=gripper_fb))
 
         if not stationary_warned and ticks >= motion_check_after:
             snap = read_dual_joint_snapshot(robot)

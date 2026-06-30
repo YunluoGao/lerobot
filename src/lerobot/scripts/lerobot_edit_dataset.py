@@ -119,6 +119,12 @@ Modify tasks - set default task with overrides for specific episodes (WARNING: m
         --operation.new_task "Default task" \
         --operation.episode_tasks '{"5": "Special task for episode 5"}'
 
+Migrate CRP dual-arm dataset observation UI56 -> UI50 (in-place, then recompute stats):
+    lerobot-edit-dataset \
+        --repo_id user/20260624_gyl_merged \
+        --root /path/to/dataset \
+        --operation.type migrate_crp_obs_ui50
+
 Convert image dataset to video format and save locally:
     lerobot-edit-dataset \
         --repo_id lerobot/pusht_image \
@@ -270,6 +276,14 @@ class RemoveFeatureConfig(OperationConfig):
 class ModifyTasksConfig(OperationConfig):
     new_task: str | None = None
     episode_tasks: dict[str, str] | None = None
+
+
+@OperationConfig.register_subclass("migrate_crp_obs_ui50")
+@dataclass
+class MigrateCrpObsUi50Config(OperationConfig):
+    """Replace legacy ``left_ui56``/``right_ui56`` in ``observation.state`` with UI50."""
+
+    copy_ui50_from_action: bool = True
 
 
 @OperationConfig.register_subclass("convert_image_to_video")
@@ -551,6 +565,33 @@ def handle_modify_tasks(cfg: EditDatasetConfig) -> None:
         modified_dataset.push_to_hub()
 
 
+def handle_migrate_crp_obs_ui50(cfg: EditDatasetConfig) -> None:
+    if not isinstance(cfg.operation, MigrateCrpObsUi50Config):
+        raise ValueError("Operation config must be MigrateCrpObsUi50Config")
+
+    if cfg.new_repo_id is not None or cfg.new_root is not None:
+        logging.warning(
+            "migrate_crp_obs_ui50 modifies datasets in-place. The --new_repo_id and --new_root "
+            "parameters are ignored."
+        )
+
+    from lerobot.scripts.crp_gp.dataset_migrate import migrate_obs_ui56_to_ui50
+
+    dataset = LeRobotDataset(cfg.repo_id, root=cfg.root)
+    logging.warning(f"Migrating dataset in-place at {dataset.root}. Original state UI56 will be overwritten.")
+
+    migrate_obs_ui56_to_ui50(
+        dataset,
+        copy_ui50_from_action=cfg.operation.copy_ui50_from_action,
+    )
+
+    logging.info(f"CRP obs UI50 migration complete at {dataset.root}")
+
+    if cfg.push_to_hub:
+        logging.info(f"Pushing to hub as {cfg.repo_id}")
+        dataset.push_to_hub()
+
+
 def handle_convert_image_to_video(cfg: EditDatasetConfig) -> None:
     # Note: Parser may create any config type with the right fields, so we access fields directly
     # instead of checking isinstance()
@@ -790,6 +831,8 @@ def edit_dataset(cfg: EditDatasetConfig) -> None:
         handle_remove_feature(cfg)
     elif operation_type == "modify_tasks":
         handle_modify_tasks(cfg)
+    elif operation_type == "migrate_crp_obs_ui50":
+        handle_migrate_crp_obs_ui50(cfg)
     elif operation_type == "convert_image_to_video":
         handle_convert_image_to_video(cfg)
     elif operation_type == "recompute_stats":

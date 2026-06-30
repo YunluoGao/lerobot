@@ -32,13 +32,21 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # Single source: dataset obs key, SDK arm (first/second), UI register index.
-# ``config.OBS_UI_KEYS`` must stay in sync (left_ui56 … right_ui58).
+# ``config.OBS_UI_KEYS`` must stay in sync (left_ui50 … right_ui58).
 UI_OBS_READ_SPEC: tuple[tuple[str, str, int, str], ...] = (
-    ("left", "first", GRIPPER_UI_POSITION, "left_ui56"),
+    ("left", "first", GRIPPER_UI_OPEN, "left_ui50"),
     ("left", "first", GRIPPER_UI_SPEED_OUT, "left_ui57"),
     ("left", "first", GRIPPER_UI_TORQUE_OUT, "left_ui58"),
-    ("right", "second", GRIPPER_UI_POSITION, "right_ui56"),
+    ("right", "second", GRIPPER_UI_OPEN, "right_ui50"),
     ("right", "second", GRIPPER_UI_SPEED_OUT, "right_ui57"),
+    ("right", "second", GRIPPER_UI_TORQUE_OUT, "right_ui58"),
+)
+
+# Deploy debug: position (UI56) + torque feedback (UI58), not stored in dataset obs.
+UI56_UI58_READ_SPEC: tuple[tuple[str, str, int, str], ...] = (
+    ("left", "first", GRIPPER_UI_POSITION, "left_ui56"),
+    ("left", "first", GRIPPER_UI_TORQUE_OUT, "left_ui58"),
+    ("right", "second", GRIPPER_UI_POSITION, "right_ui56"),
     ("right", "second", GRIPPER_UI_TORQUE_OUT, "right_ui58"),
 )
 
@@ -104,7 +112,7 @@ def validate_crp_dual_observation_features(
     ds_features: dict[str, dict],
     robot: CRPArmDual,
 ) -> None:
-    """Ensure training observation schema matches CRP dual hardware (joints, UI56–58, cameras)."""
+    """Ensure training observation schema matches CRP dual hardware (joints, UI50/57/58, cameras)."""
     state_feat = ds_features.get(OBS_STATE)
     if state_feat is None:
         raise ValueError(
@@ -149,7 +157,7 @@ def read_ui_obs_from_probe_cache(
     *,
     default_on_error: float = 0.0,
 ) -> dict[str, float]:
-    """UI56–58 from ``crp_getui_probe`` cache (same source as dataset recording)."""
+    """UI50/57/58 from ``crp_getui_probe`` cache (same source as dataset recording)."""
     obs_ui: dict[str, float] = {}
     for arm_label, _sdk_arm, ui_idx, obs_key in UI_OBS_READ_SPEC:
         latest = ui_probe.latest(arm_label) if ui_probe is not None and ui_probe.enabled else None
@@ -161,7 +169,7 @@ def read_ui_obs_from_probe_cache(
 
 
 def read_ui_obs_via_sdk(robot: CRPArmDual, *, default_on_error: float = 0.0) -> dict[str, float]:
-    """Fallback: read gripper UI56–58 through the main SDK session (contends on ``_sdk_lock``)."""
+    """Fallback: read gripper UI50/57/58 through the main SDK session (contends on ``_sdk_lock``)."""
     obs_ui: dict[str, float] = {}
     for _arm_label, sdk_arm, ui_idx, obs_key in UI_OBS_READ_SPEC:
         try:
@@ -176,24 +184,75 @@ def read_deploy_observation(
     robot: CRPArmDual,
     ui_probe: GripperUiProbeManager | None = None,
 ) -> dict[str, Any]:
-    """Joints + cameras + gripper UI56–58 (matches training ``observation.state``)."""
+    """Joints + cameras + gripper UI50/57/58 (matches training ``observation.state``)."""
     obs = build_record_observation(robot)
     if ui_probe is not None and ui_probe.enabled:
         obs.update(read_ui_obs_from_probe_cache(ui_probe))
     else:
         logger.warning(
-            "UI probe unavailable for deploy; falling back to SDK get_ui for UI56–58 "
+            "UI probe unavailable for deploy; falling back to SDK get_ui for UI50/57/58 "
             "(build: bash src/lerobot/robots/crp_arm_dual/getui_probe/build.sh)."
         )
         obs.update(read_ui_obs_via_sdk(robot))
     return obs
 
 
+def read_gripper_ui56_ui58(
+    robot: CRPArmDual,
+    ui_probe: GripperUiProbeManager | None = None,
+) -> dict[str, float]:
+    """Gripper position (UI56) and torque feedback (UI58) for deploy terminal logging."""
+    obs_ui: dict[str, float] = {}
+    if ui_probe is not None and ui_probe.enabled:
+        for arm_label, _sdk_arm, ui_idx, obs_key in UI56_UI58_READ_SPEC:
+            latest = ui_probe.latest(arm_label)
+            if latest is not None and ui_idx in latest:
+                obs_ui[obs_key] = float(latest[ui_idx])
+            else:
+                obs_ui[obs_key] = float("nan")
+        return obs_ui
+
+    for _arm_label, sdk_arm, ui_idx, obs_key in UI56_UI58_READ_SPEC:
+        try:
+            obs_ui[obs_key] = float(robot.get_ui(sdk_arm, ui_idx))
+        except Exception as exc:
+            logger.debug("read_gripper_ui56_ui58 %s: %s", obs_key, exc)
+            obs_ui[obs_key] = float("nan")
+    return obs_ui
+
+
+def format_deploy_gripper_log_line(
+    *,
+    tick: int,
+    sent: dict[str, float],
+    feedback: dict[str, float],
+) -> str:
+    """One-line summary: sent UI50 vs observed UI56/UI58."""
+
+    def _sent(key: str) -> str:
+        if key not in sent:
+            return "?"
+        return str(int(round(sent[key])))
+
+    def _obs(key: str) -> str:
+        val = feedback.get(key)
+        if val is None or val != val:  # NaN
+            return "?"
+        return str(int(round(val)))
+
+    return (
+        f"tick={tick} "
+        f"L_ui50_sent={_sent('left_ui50')} R_ui50_sent={_sent('right_ui50')} | "
+        f"obs L_ui56={_obs('left_ui56')} L_ui58={_obs('left_ui58')} | "
+        f"R_ui56={_obs('right_ui56')} R_ui58={_obs('right_ui58')}"
+    )
+
+
 def read_ui_for_dataset(
     arms: tuple[ArmTeleopState, ArmTeleopState],
     ui_probe: GripperUiProbeManager | None = None,
 ) -> tuple[dict[str, float], dict[str, float]]:
-    """UI50 from teleop state; UI56–58 from probe cache (no SDK lock on every frame)."""
+    """Action UI50 from teleop/probe; observation UI50/57/58 from probe cache."""
     obs_ui: dict[str, float] = {}
     action_ui: dict[str, float] = {}
     probe_obs = read_ui_obs_from_probe_cache(ui_probe)

@@ -16,13 +16,14 @@
 
 """CRP teach-pendant UI register indices used from Python (GP teleop / gripper)."""
 
+# UI50: gripper open command/feedback (read via getui_probe; also in action as ui50).
+# UI57–58: teach-pendant speed/torque feedback (read via getui_probe subprocess only).
 GRIPPER_UI_OPEN = 50
 GRIPPER_UI_SPEED = 51
 GRIPPER_UI_TORQUE = 52
 GRIPPER_UI_ACC = 53
 GRIPPER_UI_DCC = 54
 GRIPPER_UI_TRIGGER = 55
-# UI56–58: teach-pendant gripper feedback (read via getui_probe subprocess only).
 GRIPPER_UI_POSITION = 56
 GRIPPER_UI_SPEED_OUT = 57
 GRIPPER_UI_TORQUE_OUT = 58

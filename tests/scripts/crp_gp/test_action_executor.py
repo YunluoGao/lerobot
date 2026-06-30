@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from lerobot.scripts.crp_gp.action_executor import (
     action_array_to_dict,
+    clamp_gripper_ui50,
     clamp_joints_toward,
     extract_arm_joints,
     joint_tracking_error,
@@ -45,3 +46,15 @@ def test_clamp_replay_safety() -> None:
     current = [0.0, 10.0, 0.0, 0.0, 0.0, 0.0]
     target = [10.0, 10.0, 0.0, 0.0, 0.0, 0.0]
     assert clamp_joints_toward(current, target, 2.0) == [2.0, 10.0, 0.0, 0.0, 0.0, 0.0]
+
+
+def test_clamp_gripper_ui50_no_threshold() -> None:
+    assert clamp_gripper_ui50(50.4) == 50
+    assert clamp_gripper_ui50(256) == 255
+    assert clamp_gripper_ui50(-1) == 0
+
+
+def test_clamp_gripper_ui50_close_threshold() -> None:
+    assert clamp_gripper_ui50(99, close_threshold=100) == 0
+    assert clamp_gripper_ui50(100, close_threshold=100) == 100
+    assert clamp_gripper_ui50(200, close_threshold=100) == 200

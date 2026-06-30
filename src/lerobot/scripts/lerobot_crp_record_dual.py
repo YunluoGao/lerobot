@@ -17,7 +17,7 @@ Record a LeRobot dataset for dual CRP arms (GP teleop @ 80Hz, write @ dataset.fp
 
 Cameras: configure any subset of ``top``, ``left_wrist``, ``right_wrist`` on ``--robot.cameras``
 (only include devices that enumerate successfully).
-Observation: CRP joints + UI50 + UI56–58 (read-only feedback) + images.
+Observation: CRP joints + UI50/57/58 (read-only feedback) + images.
 Action: CRP joints + UI50 only.
 """
 

@@ -32,72 +32,109 @@ sudo chmod 666 /dev/ttyACM*
 # 相机自检（可选；多台 Orbbec 或排查时用）
 lerobot-find-cameras
 
-# Z 下限标定（SO101 遥操摆位，l/r 单次采样）
+# Z 下限标定
 lerobot-crp-calibrate-z-dual \
   --calib_z_floor_mm=42 \
   --calib_z_scale=1.0 \
   --gp_align_delay_s=5
+
+sed -i 's/"left_z_floor_mm": 132.0/"left_z_floor_mm": 137.0/' \
+  ~/.cache/huggingface/lerobot/calibration/crp_dual_z_floor.json
+
+cat ~/.cache/huggingface/lerobot/calibration/crp_dual_z_floor.json
 
 # 遥操
 lerobot-crp-tele-dual
 
 # 录制（``--dataset.single_task`` 必写）
 lerobot-crp-record-dual \
-  --dataset.repo_id=user/20260623_gyl_1 \
-  --dataset.single_task=Assemble \
-  --dataset.episode_time_s=300 \
+  --dataset.repo_id=user/20260630_gyl_right_fixed_2 \
+  --dataset.single_task="Right arm: pick part, place in center yellow box, retreat." \
+  --dataset.episode_time_s=100 \
   --dataset.reset_time_s=20 \
-  --dataset.num_episodes=10 \
+  --dataset.num_episodes=30 \
   --resume=false \
   --gp_align_delay_s=5
 
+# --dataset.single_task="Right arm: pick part, place in center yellow box, retreat."
+# --dataset.single_task="Left arm: grasp gray top, rotate 90deg CW, place on left base, release, retreat."
+# --dataset.single_task="Dual-arm assembly: right seats part in center yellow box; left rotates gray top 90deg CW, lifts with box to left base, releases."
+
 # 续录
 lerobot-crp-record-dual \
-  --dataset.repo_id=user/20260623_gyl_1 \
-  --dataset.root=/home/crp/.cache/huggingface/lerobot/user/20260623_gyl_1 \
-  --dataset.single_task=Assemble \
-  --dataset.episode_time_s=300 \
-  --dataset.reset_time_s=10 \
-  --dataset.num_episodes=7 \
+  --dataset.repo_id=user/20260630_gyl_right_fixed_1 \
+  --dataset.root=/home/crp/.cache/huggingface/lerobot/user/20260630_gyl_right_fixed_1 \
+  --dataset.single_task="Right arm: pick part, place in center yellow box, retreat." \
+  --dataset.episode_time_s=100 \
+  --dataset.reset_time_s=3 \
+  --dataset.num_episodes=10 \
   --resume=true \
   --gp_align_delay_s=5
 
 # 离线看数据
-lerobot-dataset-viz --repo-id user/20260623_gyl_1 --episode-index 18
+lerobot-dataset-viz --repo-id user/20260630_gyl_right_fixed_1 --episode-index 23
 
 # 查看文件夹中数据组数
 grep -E 'total_episodes' \
-  ~/.cache/huggingface/lerobot/user/20260623_gyl_1/meta/info.json
+  ~/.cache/huggingface/lerobot/user/20260630_gyl_right_fixed_1/meta/info.json
 
 # 合并数据集
 lerobot-edit-dataset \
-  --new_repo_id=user/20260623_gyl_Assemble \
+  --new_repo_id=user/20260630_gyl_fixed_merged \
   --operation.type=merge \
-  --operation.repo_ids="['user/20260623_gyl_1', 'user/20260623_gyl_2']"
+  --operation.repo_ids="['user/20260626_gyl_fixed_1', 'user/20260626_gyl_fixed_2', 'user/20260630_gyl_fixed_1', 'user/20260630_gyl_fixed_2']"
+
+# 删除数据
+lerobot-edit-dataset \
+  --repo_id user/20260630_gyl_fixed_2 \
+  --operation.type delete_episodes \
+  --operation.episode_indices "[23]"
 
 # 训练
+## act
 lerobot-train \
   --policy.type=act \
-  --dataset.repo_id=user/20260618_gyl_merged \
-  --output_dir=outputs/train/act_20260618_gyl \
-  --job_name=act_20260618_gyl \
+  --dataset.repo_id=user/20260630_gyl_fixed_merged \
+  --output_dir=outputs/train/act_20260630_gyl_fixed \
+  --job_name=act_20260630_gyl_fixed \
   --policy.device=cuda \
-  --steps=30000 \
-  --batch_size=16 \
+  --steps=40000 \
+  --batch_size=8 \
+  --save_freq=10000 \
   --eval.n_episodes=0 \
   --wandb.enable=true \
   --wandb.mode=offline \
   --policy.push_to_hub=false
 
+## smolvla
 lerobot-train \
   --policy.type=smolvla \
   --policy.pretrained_path=lerobot/smolvla_base \
   --policy.load_vlm_weights=true \
-  --dataset.repo_id=user/20260622_gyl_merged \
-  --output_dir=outputs/train/smolvla_20260623_gyl \
-  --job_name=smolvla_20260623_gyl \
+  --dataset.repo_id=user/20260624_gyl_merged \
+  --output_dir=outputs/train/smolvla_20260624_gyl \
+  --job_name=smolvla_20260624_gyl \
   --policy.device=cuda \
-  --steps=30000 \
+  --steps=40000 \
+  --batch_size=16 \
+  --save_freq=10000 \
+  --eval.n_episodes=0 \
+  --wandb.enable=true \
+  --wandb.mode=offline \
+  --policy.push_to_hub=false
+
+## pi0
+lerobot-train \
+  --policy.type=pi0 \
+  --policy.pretrained_path=lerobot/pi0_base \
+  --dataset.repo_id=user/20260622_gyl_merged \
+  --output_dir=outputs/train/pi0_20260623_gyl \
+  --job_name=pi0_20260623_gyl \
+  --policy.device=cuda \
+  --policy.dtype=bfloat16 \
+  --policy.gradient_checkpointing=true \
+  --policy.compile_model=true \
+  --steps=50000 \
   --batch_size=16 \
   --eval.n_episodes=0 \
   --wandb.enable=true \
@@ -106,42 +143,54 @@ lerobot-train \
 
 # GJ 回放
 lerobot-crp-replay-dual \
-  --dataset.repo_id=user/20260622_gyl_merged \
-  --dataset.episode=0 \
+  --dataset.repo_id=user/20260626_gyl_dual_merged \
+  --dataset.episode=120 \
   --max_joint_delta_deg=10 \
-  --speed_ratio=25 \
+  --speed_ratio=20 \
   --gp_align_delay_s=5
 
 # 策略部署
+## act
 lerobot-crp-deploy-dual \
-  --policy.path=outputs/train/act_20260618_gyl/checkpoints/last/pretrained_model \
-  --policy.n_action_steps=100 \
-  --single_task=rotation \
+  --policy.path=outputs/train/act_20260626_gyl_fixed/checkpoints/030000/pretrained_model \
+  --policy.n_action_steps=30 \
   --fps=16 \
-  --duration_s=600 \
+  --duration_s=null \
+  --max_joint_delta_deg=10 \
+  --speed_ratio=20 \
+  --play_sounds=false \
+  --gp_align_delay_s=5
+
+lerobot-crp-deploy-dual \
+  --policy.path=outputs/train/act_20260625_gyl_curriculum/checkpoints/030000/pretrained_model \
+  --policy.n_action_steps=10 \
+  --fps=16 \
+  --duration_s=null \
   --max_joint_delta_deg=10 \
   --speed_ratio=25 \
   --play_sounds=false \
   --gp_align_delay_s=5
 
+## smolvla
+# 改 task 内容
+# lerobot-edit-dataset \
+#   --repo_id=user/20260622_gyl_merged \
+#   --root=/home/crp/.cache/huggingface/lerobot/user/20260622_gyl_merged \
+#   --operation.type=modify_tasks \
+#   --operation.new_task="Dual-arm assembly: right seats part in center yellow box; left rotates gray top 90deg CW, lifts with box to left base, releases."
 lerobot-crp-deploy-dual \
-    --policy.path=outputs/train/smolvla_20260623_gyl/checkpoints/last/pretrained_model \
-    --policy.n_action_steps=20 \
-    --single_task=rotation \
+    --policy.path=outputs/train/smolvla_20260624_gyl/checkpoints/last/pretrained_model \
+    --policy.n_action_steps=30 \
+    --single_task="Dual-arm assembly: right seats part in center yellow box; left rotates gray top 90deg CW, lifts with box to left base, releases." \
     --fps=16 \
-    --duration_s=600 \
+    --duration_s=null \
     --max_joint_delta_deg=10 \
-    --speed_ratio=25 \
+    --speed_ratio=20 \
     --play_sounds=false \
     --gp_align_delay_s=5
 
 # 查看loss曲线（loss_curve.png + loss_history.csv）
-python scripts/plot_wandb_offline.py outputs/train/smolvla_20260623_gyl/wandb/latest-run
-
-# git
-git add.
-git commit -m "Modify"
-git push origin feature/crp-dual-arm
+python scripts/plot_wandb_offline.py outputs/train/act_20260626_gyl_fixed/wandb/latest-run
 ```
 
 改代码或首次克隆后刷新 CLI：`pip install -e ".[crp-dual-arm]"`
@@ -281,9 +330,12 @@ lerobot-crp-deploy-dual \
   --right_joint_backend=auto \
   --gripper_ui_probe=true \
   --gripper_ui_probe_hz=1.0 \
+  --gripper_ui50_close_threshold=100 \
   --gp_lock_on_exit=true \
   --play_sounds=true
 ```
+
+**夹爪 UI50 闭合阈值（deploy 专用）：** CRP 上 `ui50=0` 全闭、`255` 全开。策略若预测偏小（例如该夹紧却输出 50–99），夹爪会夹不稳。`--gripper_ui50_close_threshold=100`（**默认**）会把 **小于 100** 的 `left_ui50` / `right_ui50` **按 0 发送**（强制全闭）。`--gripper_ui50_close_threshold=null` 关闭该 remap；可试 `80` 等更保守值。仅影响 deploy/replay 的 GJ 发送，**录制不受影响**；replay 默认不启用（阈值为 `null`）。
 
 ### 查看全部 CLI 选项
 

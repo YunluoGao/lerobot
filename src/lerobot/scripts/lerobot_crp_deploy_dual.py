@@ -16,7 +16,7 @@
 Deploy a trained policy on dual CRP arms (GJ10 + ``set_GJs_second`` GJ20).
 
 Left/right joint + ui50 commands go through ``CrpDualGjExecutor`` (same path as
-``lerobot-crp-replay-dual``). Observations: CRP joints, gripper UI56–58 (via ``crp_getui_probe``
+``lerobot-crp-replay-dual``). Observations: CRP joints, gripper UI50/57/58 (via ``crp_getui_probe``
 subprocess, same as record), and cameras on ``--robot.cameras`` (must match training).
 
 Examples:
@@ -94,6 +94,8 @@ class DeployDualCRPConfig:
     right_joint_backend: str = "auto"
     gripper_ui_probe: bool = True
     gripper_ui_probe_hz: float = 1.0
+    # Policy UI50 below this value is sent as 0 (fully closed). null disables remapping.
+    gripper_ui50_close_threshold: int | None = 100
     play_sounds: bool = True
 
     def __post_init__(self) -> None:
@@ -141,6 +143,7 @@ def deploy_dual_crp(cfg: DeployDualCRPConfig) -> None:
         max_joint_delta_deg=cfg.max_joint_delta_deg,
         right_joint_backend=RightJointBackend(cfg.right_joint_backend),
         gp_align_delay_s=cfg.gp_align_delay_s,
+        gripper_ui50_close_threshold=cfg.gripper_ui50_close_threshold,
     )
     executor = CrpDualGjExecutor(robot, executor_cfg)
 
