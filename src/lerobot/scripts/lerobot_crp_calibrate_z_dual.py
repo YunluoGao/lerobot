@@ -17,8 +17,11 @@ Dual CRP Z-floor calibration via a short SO101 teleop session.
 
 Temporarily sets ``z_floor_mm=0`` so leaders can drive followers to the lowest safe
 height, then samples user-frame TCP Z once per arm (``l`` / ``r`` hotkeys).
-Results are written to ``HF_LEROBOT_CALIBRATION/crp_dual_z_floor.json`` for teleop/record.
+Results are written to ``HF_LEROBOT_CALIBRATION/crp_dual_z_floor.json`` for teleop/record
+(see ``crp_gp.config`` for persist/load/apply helpers).
 """
+
+from __future__ import annotations
 
 import logging
 import select
@@ -40,6 +43,8 @@ from lerobot.scripts.crp_gp.config import (
     CalibrateZDualConfig,
     DualGPTiming,
     TeleoperateDualCRPConfig,
+    default_z_floor_calib_path,
+    save_z_floor_calib,
     teleop_cfg_for_calib,
 )
 from lerobot.scripts.crp_gp.loop import (
@@ -50,7 +55,6 @@ from lerobot.scripts.crp_gp.loop import (
     prepare_dual_gp_teleop_startup,
 )
 from lerobot.scripts.crp_gp.mappers.so101_urdf import SO101_ARM_MOTOR_NAMES, resolve_so101_urdf_path
-from lerobot.scripts.crp_gp.z_floor_calib import default_z_floor_calib_path, save_z_floor_calib
 from lerobot.teleoperators import make_teleoperator_from_config
 from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.robot_utils import precise_sleep

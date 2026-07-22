@@ -6,16 +6,37 @@ from lerobot.scripts.crp_gp.action_executor import (
     clamp_joints_toward,
     extract_arm_joints,
     joint_tracking_error,
-    joints_to_gp_from_baseline,
     validate_dual_action_keys,
 )
+
+# Legacy joint→GP heuristic (removed from production; keep coverage here).
+_JOINT_TO_GP_SCALE: tuple[float, float, float, float, float, float] = (
+    3.5,
+    3.5,
+    2.5,
+    1.0,
+    1.0,
+    1.0,
+)
+
+
+def _joints_to_gp_from_baseline(
+    baseline_joints: list[float],
+    baseline_tcp: list[float],
+    command_joints: list[float],
+    scales: tuple[float, float, float, float, float, float] = _JOINT_TO_GP_SCALE,
+) -> list[float]:
+    gp = [float(v) for v in baseline_tcp]
+    for i, (j0, jt, s) in enumerate(zip(baseline_joints, command_joints, scales, strict=True)):
+        gp[i] += (float(jt) - float(j0)) * float(s)
+    return gp
 
 
 def test_joints_to_gp_from_baseline() -> None:
     baseline_j = [0.0, 90.0, 0.0, 0.0, 0.0, 0.0]
     baseline_tcp = [100.0, 200.0, 300.0, 0.0, 0.0, 0.0]
     cmd_j = [10.0, 90.0, 0.0, 0.0, 0.0, 0.0]
-    gp = joints_to_gp_from_baseline(baseline_j, baseline_tcp, cmd_j)
+    gp = _joints_to_gp_from_baseline(baseline_j, baseline_tcp, cmd_j)
     assert gp[0] == 135.0
     assert gp[1] == 200.0
 

@@ -15,7 +15,6 @@
 # limitations under the License.
 
 import builtins
-import copy
 import logging
 import math
 from collections import deque
@@ -30,6 +29,7 @@ from lerobot.utils.import_utils import _transformers_available, require_package
 
 # Conditional import for type checking and lazy loading
 if TYPE_CHECKING or _transformers_available:
+    from transformers.cache_utils import DynamicCache
     from transformers.models.auto import CONFIG_MAPPING
     from transformers.models.gemma import modeling_gemma
 
@@ -41,6 +41,7 @@ if TYPE_CHECKING or _transformers_available:
     )
 else:
     CONFIG_MAPPING = None
+    DynamicCache = None
     modeling_gemma = None
     PiGemmaForCausalLM = None
     _gated_residual = None
@@ -50,6 +51,8 @@ from lerobot.configs import PreTrainedConfig
 from lerobot.utils.constants import (
     ACTION,
     OBS_LANGUAGE_ATTENTION_MASK,
+    OBS_LANGUAGE_TOKEN_AR_MASK,
+    OBS_LANGUAGE_TOKEN_LOSS_MASK,
     OBS_LANGUAGE_TOKENS,
     OPENPI_ATTENTION_MASK_VALUE,
 )
@@ -57,6 +60,15 @@ from lerobot.utils.constants import (
 from ..pretrained import PreTrainedPolicy, T
 from ..rtc.modeling_rtc import RTCProcessor
 from .configuration_pi05 import DEFAULT_IMAGE_SIZE, PI05Config
+from .subtask_decode_utils import (
+    build_subtask_constrained_decoder,
+    last_valid_lang_indices,
+    map_to_nearest_candidate,
+    mask_logits_to_allowed,
+    sample_next_token,
+    should_stop_subtask_decode,
+    truncate_tokens_before_subtask,
+)
 
 
 class ActionSelectKwargs(TypedDict, total=False):
@@ -136,6 +148,15 @@ def make_att_2d_masks(pad_masks, att_masks):  # see openpi `make_att_2d_masks` (
     att_2d_masks = cumsum[:, None, :] <= cumsum[:, :, None]
     pad_2d_masks = pad_masks[:, None, :] * pad_masks[:, :, None]
     return att_2d_masks & pad_2d_masks
+
+
+def clone_past_key_values(past_key_values):
+    """Clone the DynamicCache returned by prefix prefill for compiled denoising."""
+    return DynamicCache(
+        tuple(
+            (keys.clone(), values.clone(), sliding_window) for keys, values, sliding_window in past_key_values
+        )
+    )
 
 
 def pad_vector(vector, new_dim):
@@ -223,17 +244,85 @@ def resize_with_pad_torch(  # see openpi `resize_with_pad_torch` (exact copy)
     return padded_images
 
 
+def _joint_attention_with_insulation(
+    self_attn_module,
+    query_states: torch.Tensor,
+    key_states: torch.Tensor,
+    value_states: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scaling: float,
+    prefix_len: int,
+) -> torch.Tensor:
+    """Knowledge-insulated joint attention between VLM prefix and action expert suffix.
+
+    Implements the stop-gradient recipe from the KI paper (Eq. 5-6): action-expert queries
+    may attend to backbone keys/values, but flow-matching gradients do not update backbone K/V.
+    """
+    num_key_value_groups = self_attn_module.num_key_value_groups
+
+    q_b = query_states[:, :, :prefix_len, :]
+    q_a = query_states[:, :, prefix_len:, :]
+    k_b = key_states[:, :, :prefix_len, :]
+    k_a = key_states[:, :, prefix_len:, :]
+    v_b = value_states[:, :, :prefix_len, :]
+    v_a = value_states[:, :, prefix_len:, :]
+
+    k_b_rep = modeling_gemma.repeat_kv(k_b, num_key_value_groups)
+    k_a_rep = modeling_gemma.repeat_kv(k_a, num_key_value_groups)
+    v_b_rep = modeling_gemma.repeat_kv(v_b, num_key_value_groups)
+    v_a_rep = modeling_gemma.repeat_kv(v_a, num_key_value_groups)
+    k_b_insulated = modeling_gemma.repeat_kv(k_b.detach(), num_key_value_groups)
+    v_b_insulated = modeling_gemma.repeat_kv(v_b.detach(), num_key_value_groups)
+
+    attn_bb = torch.matmul(q_b, k_b_rep.transpose(2, 3)) * scaling
+    attn_ba = torch.matmul(q_b, k_a_rep.transpose(2, 3)) * scaling
+    attn_ab = torch.matmul(q_a, k_b_insulated.transpose(2, 3)) * scaling
+    attn_aa = torch.matmul(q_a, k_a_rep.transpose(2, 3)) * scaling
+
+    attn_weights = torch.cat(
+        [torch.cat([attn_bb, attn_ba], dim=-1), torch.cat([attn_ab, attn_aa], dim=-1)],
+        dim=-2,
+    )
+
+    if attention_mask is not None:
+        causal_mask = attention_mask[:, :, :, : attn_weights.shape[-1]]
+        attn_weights = attn_weights + causal_mask
+
+    attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
+    attn_weights = F.dropout(
+        attn_weights,
+        p=0.0,
+        training=self_attn_module.training,
+    )
+
+    probs_bb = attn_weights[:, :, :prefix_len, :prefix_len]
+    probs_ba = attn_weights[:, :, :prefix_len, prefix_len:]
+    probs_ab = attn_weights[:, :, prefix_len:, :prefix_len]
+    probs_aa = attn_weights[:, :, prefix_len:, prefix_len:]
+
+    out_b = torch.matmul(probs_bb, v_b_rep) + torch.matmul(probs_ba, v_a_rep)
+    out_a = torch.matmul(probs_ab, v_b_insulated) + torch.matmul(probs_aa, v_a_rep)
+
+    attn_output = torch.cat([out_b, out_a], dim=2)
+    return attn_output.transpose(1, 2).contiguous()
+
+
 # Define the complete layer computation function for gradient checkpointing
 def compute_layer_complete(
-    layer_idx, inputs_embeds, attention_mask, position_ids, adarms_cond, paligemma, gemma_expert
+    inputs_embeds,
+    attention_mask,
+    position_ids,
+    adarms_cond,
+    layers,
+    rotary_emb,
+    knowledge_insulation=False,
 ):
-    models = [paligemma.model.language_model, gemma_expert.model]
     query_states = []
     key_states = []
     value_states = []
     gates = []
     for i, hidden_states in enumerate(inputs_embeds):
-        layer = models[i].layers[layer_idx]
+        layer = layers[i]
         hidden_states, gate = layernorm_forward(layer.input_layernorm, hidden_states, adarms_cond[i])
         gates.append(gate)
         input_shape = hidden_states.shape[:-1]
@@ -255,29 +344,44 @@ def compute_layer_complete(
         device=query_states.device,
         dtype=query_states.dtype,
     )
-    cos, sin = paligemma.model.language_model.rotary_emb(dummy_tensor, position_ids)
+    cos, sin = rotary_emb(dummy_tensor, position_ids)
     query_states, key_states = modeling_gemma.apply_rotary_pos_emb(
         query_states, key_states, cos, sin, unsqueeze_dim=1
     )
     batch_size = query_states.shape[0]
-    scaling = paligemma.model.language_model.layers[layer_idx].self_attn.scaling
+    paligemma_layer = layers[0]
+    scaling = paligemma_layer.self_attn.scaling
+    self_attn = paligemma_layer.self_attn
+    prefix_len = inputs_embeds[0].shape[1]
+    use_insulation = knowledge_insulation and len(inputs_embeds) == 2 and prefix_len > 0
     # Attention computation
-    att_output, _ = modeling_gemma.eager_attention_forward(
-        paligemma.model.language_model.layers[layer_idx].self_attn,
-        query_states,
-        key_states,
-        value_states,
-        attention_mask,
-        scaling,
-    )
+    if use_insulation:
+        att_output = _joint_attention_with_insulation(
+            self_attn,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            scaling,
+            prefix_len,
+        )
+    else:
+        att_output, _ = modeling_gemma.eager_attention_forward(
+            self_attn,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            scaling,
+        )
     # Get head_dim from the current layer, not from the model
-    head_dim = paligemma.model.language_model.layers[layer_idx].self_attn.head_dim
+    head_dim = paligemma_layer.self_attn.head_dim
     att_output = att_output.reshape(batch_size, -1, 1 * 8 * head_dim)
     # Process layer outputs
     outputs_embeds = []
     start_pos = 0
     for i, hidden_states in enumerate(inputs_embeds):
-        layer = models[i].layers[layer_idx]
+        layer = layers[i]
         end_pos = start_pos + hidden_states.shape[1]
         if att_output.dtype != layer.self_attn.o_proj.weight.dtype:
             att_output = att_output.to(layer.self_attn.o_proj.weight.dtype)
@@ -347,12 +451,14 @@ class PaliGemmaWithExpertModel(
         image_size: int = DEFAULT_IMAGE_SIZE,
         freeze_vision_encoder: bool = False,
         train_expert_only: bool = False,
+        enable_knowledge_insulation: bool = False,
     ):
         if use_adarms is None:
             use_adarms = [False, False]
         super().__init__()
         self.freeze_vision_encoder = freeze_vision_encoder
         self.train_expert_only = train_expert_only
+        self.enable_knowledge_insulation = enable_knowledge_insulation
 
         vlm_config_hf = CONFIG_MAPPING["paligemma"]()
         vlm_config_hf._vocab_size = 257152  # noqa: SLF001
@@ -485,8 +591,9 @@ class PaliGemmaWithExpertModel(
             prefix_output = None
             prefix_past_key_values = None
         else:
-            models = [self.paligemma.model.language_model, self.gemma_expert.model]
-            num_layers = self.paligemma.config.text_config.num_hidden_layers
+            paligemma_layers = self.paligemma.model.language_model.layers
+            gemma_expert_layers = self.gemma_expert.model.layers
+            rotary_emb = self.paligemma.model.language_model.rotary_emb
 
             # Check if gradient checkpointing is enabled for any of the models
             use_gradient_checkpointing = (
@@ -496,36 +603,41 @@ class PaliGemmaWithExpertModel(
             ) or (hasattr(self, "gradient_checkpointing") and self.gradient_checkpointing and self.training)
 
             # Process all layers with gradient checkpointing if enabled
-            for layer_idx in range(num_layers):
+            for layers in zip(paligemma_layers, gemma_expert_layers, strict=True):
                 if use_gradient_checkpointing:
                     inputs_embeds = torch.utils.checkpoint.checkpoint(
                         compute_layer_complete,
-                        layer_idx,
                         inputs_embeds,
                         attention_mask,
                         position_ids,
                         adarms_cond,
+                        layers,
+                        rotary_emb,
+                        self.enable_knowledge_insulation,
                         use_reentrant=False,
                         preserve_rng_state=False,
-                        paligemma=self.paligemma,
-                        gemma_expert=self.gemma_expert,
                     )
                 else:
                     inputs_embeds = compute_layer_complete(
-                        layer_idx,
                         inputs_embeds,
                         attention_mask,
                         position_ids,
                         adarms_cond,
-                        paligemma=self.paligemma,
-                        gemma_expert=self.gemma_expert,
+                        layers,
+                        rotary_emb,
+                        self.enable_knowledge_insulation,
                     )
 
             # final norm
+            final_norms = (
+                self.paligemma.model.language_model.norm,
+                self.gemma_expert.model.norm,
+            )
+
             def compute_final_norms(inputs_embeds, adarms_cond):
                 outputs_embeds = []
                 for i, hidden_states in enumerate(inputs_embeds):
-                    out_emb, _ = layernorm_forward(models[i].norm, hidden_states, adarms_cond[i])
+                    out_emb, _ = layernorm_forward(final_norms[i], hidden_states, adarms_cond[i])
                     outputs_embeds.append(out_emb)
                 return outputs_embeds
 
@@ -572,6 +684,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             image_size=config.image_resolution[0],
             freeze_vision_encoder=config.freeze_vision_encoder,
             train_expert_only=config.train_expert_only,
+            enable_knowledge_insulation=config.enable_knowledge_insulation,
         )
 
         self.action_in_proj = nn.Linear(config.max_action_dim, action_expert_config.width)
@@ -582,6 +695,11 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         # Initialize gradient checkpointing flag
         self.gradient_checkpointing_enabled = False
+        self._paligemma_tokenizer = None
+        if config.enable_subtask_loss or config.hierarchical_inference:
+            from transformers import AutoTokenizer
+
+            self._paligemma_tokenizer = AutoTokenizer.from_pretrained("google/paligemma-3b-pt-224")
 
         # Compile model if requested
         if config.compile_model:
@@ -620,7 +738,40 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
     def _prepare_attention_masks_4d(self, att_2d_masks):
         """Helper method to prepare 4D attention masks for transformer."""
         att_2d_masks_4d = att_2d_masks[:, None, :, :]
-        return torch.where(att_2d_masks_4d, 0.0, OPENPI_ATTENTION_MASK_VALUE)
+        mask = torch.where(att_2d_masks_4d, 0.0, OPENPI_ATTENTION_MASK_VALUE)         
+        return mask.to(dtype=self._joint_attention_dtype())
+
+    def _joint_attention_dtype(self) -> torch.dtype:
+        """Dtype expected by the joint PaliGemma + action-expert attention stack."""
+        return (
+            self.paligemma_with_expert.paligemma.model.language_model.layers[0]
+            .self_attn.q_proj.weight.dtype
+        )
+
+    def _align_to_joint_attention_dtype(self, tensor: torch.Tensor) -> torch.Tensor:
+        target_dtype = self._joint_attention_dtype()
+        if tensor.dtype == target_dtype:
+            return tensor
+        return tensor.to(dtype=target_dtype)
+
+    def _apply_lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Project language hidden states to vocab logits with dtype-safe matmul."""
+        lm_head = self.paligemma_with_expert.paligemma.lm_head
+        head_dtype = lm_head.weight.dtype
+        if hidden.dtype != head_dtype:
+            hidden = hidden.to(dtype=head_dtype)
+        return lm_head(hidden).float()
+
+    def _apply_linear(self, linear: nn.Linear, inputs: torch.Tensor) -> torch.Tensor:
+        """Run a linear layer after aligning activations to the weight dtype."""
+        weight_dtype = linear.weight.dtype
+        if inputs.dtype != weight_dtype:
+            inputs = inputs.to(dtype=weight_dtype)
+        return linear(inputs)
+
+    def _apply_action_out_proj(self, suffix_out: torch.Tensor) -> torch.Tensor:
+        """Project expert hidden states to action velocities with dtype-safe matmul."""
+        return self._apply_linear(self.action_out_proj, suffix_out).float()
 
     def sample_noise(self, shape, device):
         return torch.normal(
@@ -638,15 +789,10 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         time = time_beta * self.config.time_sampling_scale + self.config.time_sampling_offset
         return time.to(dtype=torch.float32, device=device)
 
-    def embed_prefix(
-        self, images, img_masks, tokens, masks
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Embed images with SigLIP and language tokens with embedding layer."""
+    def _embed_images(self, images, img_masks) -> tuple[torch.Tensor, torch.Tensor]:
+        """Embed all camera images once (SigLIP). Returns ``(image_embs, image_pad_masks)``."""
         embs = []
         pad_masks = []
-        att_masks = []
-
-        # Process images
         for img, img_mask in zip(images, img_masks, strict=True):
 
             def image_embed_func(img):
@@ -654,31 +800,103 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
             img_emb = self._apply_checkpoint(image_embed_func, img)
             bsize, num_img_embs = img_emb.shape[:2]
-
             embs.append(img_emb)
             pad_masks.append(img_mask[:, None].expand(bsize, num_img_embs))
-            att_masks += [0] * num_img_embs
 
-        # Process language tokens
-        def lang_embed_func(tokens):
-            lang_emb = self.paligemma_with_expert.embed_language_tokens(tokens)
-            return lang_emb
+        if not embs:
+            raise ValueError("At least one image is required for PI05 prefix embedding.")
+        return torch.cat(embs, dim=1), torch.cat(pad_masks, dim=1)
+
+    def _assemble_prefix_embs(
+        self,
+        image_embs: torch.Tensor,
+        image_pad_masks: torch.Tensor,
+        tokens: torch.Tensor,
+        masks: torch.Tensor,
+        lang_att_masks: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        """Concatenate cached image embeddings with language token embeddings."""
+
+        def lang_embed_func(lang_tokens):
+            return self.paligemma_with_expert.embed_language_tokens(lang_tokens)
 
         lang_emb = self._apply_checkpoint(lang_embed_func, tokens)
-        embs.append(lang_emb)
-        pad_masks.append(masks)
-
+        num_image_tokens = image_embs.shape[1]
         num_lang_embs = lang_emb.shape[1]
-        att_masks += [0] * num_lang_embs
+        bsize = lang_emb.shape[0]
 
-        embs = torch.cat(embs, dim=1)
-        pad_masks = torch.cat(pad_masks, dim=1)
-        att_masks = torch.tensor(att_masks, dtype=torch.bool, device=pad_masks.device)
+        joint_dtype = self._joint_attention_dtype()
+        image_embs = image_embs.to(dtype=joint_dtype)
+        lang_emb = lang_emb.to(dtype=joint_dtype)
+        embs = torch.cat([image_embs, lang_emb], dim=1)
+        pad_masks = torch.cat([image_pad_masks, masks], dim=1)
 
-        bsize = pad_masks.shape[0]
-        att_masks = att_masks[None, :].expand(bsize, len(att_masks))
+        if lang_att_masks is not None:
+            lang_att_masks = lang_att_masks.to(device=pad_masks.device)
+            att_masks = torch.zeros(
+                bsize, num_image_tokens + num_lang_embs, dtype=torch.bool, device=pad_masks.device
+            )
+            for batch_idx in range(bsize):
+                lang_ar = lang_att_masks[batch_idx, :num_lang_embs].to(torch.bool)
+                att_masks[batch_idx, num_image_tokens : num_image_tokens + num_lang_embs] = lang_ar
+        else:
+            att_masks = torch.zeros(
+                bsize, num_image_tokens + num_lang_embs, dtype=torch.bool, device=pad_masks.device
+            )
 
+        return embs, pad_masks, att_masks, num_image_tokens
+
+    def embed_prefix(
+        self,
+        images,
+        img_masks,
+        tokens,
+        masks,
+        lang_att_masks=None,
+        cached_images: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Embed images with SigLIP and language tokens with embedding layer."""
+        if cached_images is None:
+            cached_images = self._embed_images(images, img_masks)
+        embs, pad_masks, att_masks, _ = self._assemble_prefix_embs(
+            cached_images[0], cached_images[1], tokens, masks, lang_att_masks
+        )
         return embs, pad_masks, att_masks
+
+    def _forward_prefix_lm(
+        self,
+        prefix_embs: torch.Tensor,
+        prefix_pad_masks: torch.Tensor,
+        prefix_att_masks: torch.Tensor,
+        *,
+        past_key_values=None,
+        use_cache: bool = False,
+        incremental: bool = False,
+    ) -> tuple[torch.Tensor, object | None]:
+        """Run the PaliGemma language tower on prefix embeddings."""
+        prefix_embs = self._align_to_joint_attention_dtype(prefix_embs)
+        if incremental:
+            if past_key_values is None:
+                raise ValueError("incremental prefix forward requires past_key_values")
+            prefix_embs = prefix_embs[:, -1:, :]
+            full_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+            query_idx = prefix_pad_masks.shape[1] - 1
+            prefix_att_2d_masks = full_att_2d_masks[:, query_idx : query_idx + 1, :]
+            position_ids = torch.cumsum(prefix_pad_masks, dim=1)[:, -1:] - 1
+        else:
+            prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+            position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+
+        prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)
+        (prefix_out, _), past_key_values = self.paligemma_with_expert.forward(
+            attention_mask=prefix_att_2d_masks_4d,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=[prefix_embs, None],
+            use_cache=use_cache,
+            adarms_cond=[None, None],
+        )
+        return prefix_out, past_key_values
 
     def embed_suffix(self, noisy_actions, timestep):
         """Embed noisy_actions, timestep to prepare for Expert Gemma processing."""
@@ -698,18 +916,19 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         # Fuse timestep + action information using an MLP
         def action_proj_func(noisy_actions):
-            return self.action_in_proj(noisy_actions)
+            return self._apply_linear(self.action_in_proj, noisy_actions)
 
         action_emb = self._apply_checkpoint(action_proj_func, noisy_actions)
 
         def time_mlp_func(time_emb):
-            x = self.time_mlp_in(time_emb)
+            x = self._apply_linear(self.time_mlp_in, time_emb)
             x = F.silu(x)
-            x = self.time_mlp_out(x)
+            x = self._apply_linear(self.time_mlp_out, x)
             return F.silu(x)
 
         time_emb = self._apply_checkpoint(time_mlp_func, time_emb)
         action_time_emb = action_emb
+        # AdaRMS dense layers stay float32 (OpenPI); do not cast cond to bf16.
         adarms_cond = time_emb
 
         embs.append(action_time_emb)
@@ -725,34 +944,94 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         att_masks = torch.tensor(att_masks, dtype=embs.dtype, device=embs.device)
         att_masks = att_masks[None, :].expand(bsize, len(att_masks))
 
+        embs = self._align_to_joint_attention_dtype(embs)
         return embs, pad_masks, att_masks, adarms_cond
 
-    def forward(self, images, img_masks, tokens, masks, actions, noise, time) -> Tensor:
-        """Do a full training forward pass and compute the loss."""
-        time_expanded = time[:, None, None]
-        x_t = time_expanded * noise + (1 - time_expanded) * actions
-        u_t = noise - actions
+    def _compute_subtask_loss(
+        self,
+        prefix_out: Tensor,
+        tokens: Tensor,
+        masks: Tensor,
+        token_loss_mask: Tensor,
+    ) -> Tensor:
+        """Per-sample subtask CE loss, shape ``(batch_size,)``."""
+        num_lang = tokens.shape[1]
+        lang_hidden = prefix_out[:, -num_lang:, :]
+        logits = self._apply_lm_head(lang_hidden[:, :-1, :])
+        targets = tokens[:, 1:]
+        mask = token_loss_mask[:, 1:] & masks[:, 1:]
+        loss_fct = nn.CrossEntropyLoss(reduction="none")
+        per_token = loss_fct(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))
+        per_token = per_token.reshape(targets.shape[0], targets.shape[1])
+        masked = per_token * mask.float()
+        return masked.sum(dim=1) / mask.sum(dim=1).clamp(min=1)
 
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, tokens, masks)
-        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(x_t, time)
+    def _maybe_apply_scheduled_sampling(
+        self,
+        images,
+        img_masks,
+        tokens: Tensor,
+        masks: Tensor,
+        token_ar_mask: Tensor | None,
+        token_loss_mask: Tensor | None,
+        scheduled_sampling_prob: float,
+    ) -> tuple[Tensor, Tensor, Tensor | None, bool]:
+        """Replace GT subtask tokens with model predictions for the action prefix (training only).
 
+        Returns ``(tokens, masks, ar_mask, applied)``. When ``applied`` is True the returned
+        language sequence was regenerated from the ``Action:`` boundary; the caller should keep
+        teacher-forcing CE on the original GT tokens.
+        """
         if (
-            self.paligemma_with_expert.paligemma.model.language_model.layers[0].self_attn.q_proj.weight.dtype
-            == torch.bfloat16
+            not self.training
+            or scheduled_sampling_prob <= 0.0
+            or token_loss_mask is None
+            or not token_loss_mask.any()
         ):
-            suffix_embs = suffix_embs.to(dtype=torch.bfloat16)
-            prefix_embs = prefix_embs.to(dtype=torch.bfloat16)
+            return tokens, masks, token_ar_mask, False
+        if torch.rand(1, device=tokens.device).item() >= scheduled_sampling_prob:
+            return tokens, masks, token_ar_mask, False
+
+        truncated_tokens, truncated_masks, _ = truncate_tokens_before_subtask(
+            tokens, masks, token_loss_mask, token_ar_mask
+        )
+        pred_tokens, pred_masks, _text, pred_ar_mask, _cache = self.generate_subtask_tokens(
+            images, img_masks, truncated_tokens, truncated_masks
+        )
+        return pred_tokens, pred_masks, pred_ar_mask, True
+
+    def _forward_joint_prefix_suffix(
+        self,
+        images,
+        img_masks,
+        tokens: Tensor,
+        masks: Tensor,
+        token_ar_mask: Tensor | None,
+        suffix_embs: Tensor,
+        suffix_pad_masks: Tensor,
+        suffix_att_masks: Tensor,
+        adarms_cond: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        """Run one joint PaliGemma + expert forward; return ``(prefix_out, action_chunk_out)``."""
+        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+            images, img_masks, tokens, masks, lang_att_masks=token_ar_mask
+        )
+
+        joint_dtype = self._joint_attention_dtype()
+        # Clone so dual SS+CE forwards do not alias into each other's dtype casts.
+        suffix_embs = suffix_embs.to(dtype=joint_dtype)
+        if prefix_embs.dtype != joint_dtype:
+            prefix_embs = prefix_embs.to(dtype=joint_dtype)
 
         pad_masks = torch.cat([prefix_pad_masks, suffix_pad_masks], dim=1)
         att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
 
         att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
         position_ids = torch.cumsum(pad_masks, dim=1) - 1
-
         att_2d_masks_4d = self._prepare_attention_masks_4d(att_2d_masks)
 
         def forward_func(prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond):
-            (_, suffix_out), _ = self.paligemma_with_expert.forward(
+            (prefix_out, suffix_out), _ = self.paligemma_with_expert.forward(
                 attention_mask=att_2d_masks_4d,
                 position_ids=position_ids,
                 past_key_values=None,
@@ -760,21 +1039,287 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                 use_cache=False,
                 adarms_cond=[None, adarms_cond],
             )
-            return suffix_out
+            return prefix_out, suffix_out
 
-        suffix_out = self._apply_checkpoint(
+        prefix_out, suffix_out = self._apply_checkpoint(
             forward_func, prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond
         )
+        return prefix_out, suffix_out[:, -self.config.chunk_size :]
 
-        suffix_out = suffix_out[:, -self.config.chunk_size :]
-        suffix_out = suffix_out.to(dtype=torch.float32)
+    def forward(
+        self,
+        images,
+        img_masks,
+        tokens,
+        masks,
+        actions,
+        noise,
+        time,
+        token_ar_mask=None,
+        token_loss_mask=None,
+        *,
+        scheduled_sampling_prob: float = 0.0,
+        compute_action_loss: bool = True,
+    ) -> tuple[Tensor, Tensor | None]:
+        """Do a full training forward pass and compute action (+ optional subtask) loss."""
+        time_expanded = time[:, None, None]
+        x_t = time_expanded * noise + (1 - time_expanded) * actions
+        u_t = noise - actions
+
+        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(x_t, time)
+
+        action_tokens = tokens
+        action_masks = masks
+        action_ar_mask = token_ar_mask
+        ss_applied = False
+        if compute_action_loss:
+            action_tokens, action_masks, action_ar_mask, ss_applied = self._maybe_apply_scheduled_sampling(
+                images,
+                img_masks,
+                tokens,
+                masks,
+                token_ar_mask,
+                token_loss_mask,
+                scheduled_sampling_prob,
+            )
+
+        need_subtask_loss = token_loss_mask is not None
+        # When SS fires, keep teacher-forcing CE on GT tokens and condition actions on predictions.
+        if ss_applied and need_subtask_loss:
+            prefix_out, _ = self._forward_joint_prefix_suffix(
+                images,
+                img_masks,
+                tokens,
+                masks,
+                token_ar_mask,
+                suffix_embs,
+                suffix_pad_masks,
+                suffix_att_masks,
+                adarms_cond,
+            )
+            subtask_loss = self._compute_subtask_loss(prefix_out, tokens, masks, token_loss_mask)
+            _, suffix_out = self._forward_joint_prefix_suffix(
+                images,
+                img_masks,
+                action_tokens,
+                action_masks,
+                action_ar_mask,
+                suffix_embs,
+                suffix_pad_masks,
+                suffix_att_masks,
+                adarms_cond,
+            )
+        else:
+            prefix_out, suffix_out = self._forward_joint_prefix_suffix(
+                images,
+                img_masks,
+                action_tokens,
+                action_masks,
+                action_ar_mask,
+                suffix_embs,
+                suffix_pad_masks,
+                suffix_att_masks,
+                adarms_cond,
+            )
+            subtask_loss = None
+            if need_subtask_loss:
+                subtask_loss = self._compute_subtask_loss(prefix_out, tokens, masks, token_loss_mask)
 
         def action_out_proj_func(suffix_out):
-            return self.action_out_proj(suffix_out)
+            return self._apply_action_out_proj(suffix_out)
 
         v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
+        action_loss = F.mse_loss(u_t, v_t, reduction="none")
+        if not compute_action_loss:
+            action_loss = action_loss.detach() * 0.0
 
-        return F.mse_loss(u_t, v_t, reduction="none")
+        return action_loss, subtask_loss
+
+    @torch.no_grad()
+    def generate_subtask_tokens(
+        self,
+        images,
+        img_masks,
+        tokens,
+        masks,
+        max_steps: int | None = None,
+    ) -> tuple[Tensor, Tensor, str, Tensor, tuple[object, Tensor] | None]:
+        """Autoregressively decode subtask language tokens after the ``Action:`` prefix.
+
+        Returns ``(tokens, masks, subtask_text, lang_att_masks, prefix_cache)``.
+        ``prefix_cache`` is ``(past_key_values, prefix_pad_masks)`` when caching is enabled and
+        batch size is 1; otherwise ``None``.
+        """
+        max_steps = max_steps or self.config.max_subtask_tokens
+        device = tokens.device
+        bsize = tokens.shape[0]
+        batch_indices = torch.arange(bsize, device=device)
+        use_kv_cache = getattr(self.config, "subtask_decode_use_cache", True) and bsize == 1
+
+        curr_tokens = tokens.clone()
+        curr_masks = masks.clone()
+        write_pos = curr_masks.sum(dim=1)
+        prefix_len = write_pos.clone()
+
+        cached_images = self._embed_images(images, img_masks)
+        num_image_tokens = cached_images[0].shape[1]
+        decode_lang_att_masks = torch.zeros_like(curr_masks, dtype=torch.int32)
+        past_key_values = None
+        prefix_pad_masks: Tensor | None = None
+
+        constrained_decoder = None
+        generated_suffixes: list[list[int]] = [[] for _ in range(bsize)]
+        if (
+            self.config.subtask_candidate_match == "constrained"
+            and self.config.subtask_candidates
+            and self._paligemma_tokenizer is not None
+            and bsize == 1
+        ):
+            prefix_token_ids = curr_tokens[0, : int(write_pos[0].item())].tolist()
+            prefix_text = self._paligemma_tokenizer.decode(prefix_token_ids, skip_special_tokens=True)
+            constrained_decoder = build_subtask_constrained_decoder(
+                prefix_text,
+                self.config.subtask_candidates,
+                self._paligemma_tokenizer,
+            )
+
+        for _ in range(max_steps):
+            can_write = write_pos < self.config.tokenizer_max_length
+            if not can_write.any():
+                break
+
+            active_lang_len = int(write_pos[0].item()) if bsize == 1 else int(write_pos.max().item())
+            pl = int(prefix_len[0].item()) if bsize == 1 else 0
+            wl = int(write_pos[0].item()) if bsize == 1 else int(write_pos.max().item())
+            decode_lang_att_masks.zero_()
+            if wl > pl:
+                decode_lang_att_masks[:, pl:wl] = 1
+
+            active_tokens = curr_tokens[:, :active_lang_len]
+            active_masks = curr_masks[:, :active_lang_len]
+            active_lang_att = decode_lang_att_masks[:, :active_lang_len]
+
+            if use_kv_cache and past_key_values is not None:
+                _, prefix_pad_masks, prefix_att_masks, _ = self._assemble_prefix_embs(
+                    cached_images[0],
+                    cached_images[1],
+                    curr_tokens[:, :active_lang_len],
+                    curr_masks[:, :active_lang_len],
+                    active_lang_att,
+                )
+                new_lang_emb = self.paligemma_with_expert.embed_language_tokens(
+                    curr_tokens[:, active_lang_len - 1 : active_lang_len]
+                )
+                prefix_out, past_key_values = self._forward_prefix_lm(
+                    new_lang_emb,
+                    prefix_pad_masks,
+                    prefix_att_masks,
+                    past_key_values=past_key_values,
+                    use_cache=True,
+                    incremental=True,
+                )
+                last_hidden = prefix_out[:, -1, :]
+            else:
+                prefix_embs, prefix_pad_masks, prefix_att_masks, _ = self._assemble_prefix_embs(
+                    cached_images[0],
+                    cached_images[1],
+                    active_tokens,
+                    active_masks,
+                    active_lang_att,
+                )
+                prefix_out, past_key_values = self._forward_prefix_lm(
+                    prefix_embs,
+                    prefix_pad_masks,
+                    prefix_att_masks,
+                    past_key_values=None,
+                    use_cache=use_kv_cache,
+                    incremental=False,
+                )
+                lang_indices = last_valid_lang_indices(curr_masks[:, :active_lang_len], num_image_tokens)
+                last_hidden = prefix_out[batch_indices, lang_indices]
+
+            last_logits = self._apply_lm_head(last_hidden.unsqueeze(1))
+            step_logits = last_logits[:, -1, :]
+            if constrained_decoder is not None and bsize == 1:
+                allowed = constrained_decoder.allowed_next_tokens(generated_suffixes[0])
+                step_logits = mask_logits_to_allowed(step_logits, allowed)
+            next_token = sample_next_token(
+                step_logits,
+                temperature=self.config.subtask_decode_temperature,
+                top_p=self.config.subtask_decode_top_p,
+                top_k=self.config.subtask_decode_top_k,
+            )
+
+            for batch_idx in range(bsize):
+                if not can_write[batch_idx]:
+                    continue
+                pos = write_pos[batch_idx].item()
+                curr_tokens[batch_idx, pos] = next_token[batch_idx]
+                curr_masks[batch_idx, pos] = True
+                write_pos[batch_idx] += 1
+                if constrained_decoder is not None:
+                    generated_suffixes[batch_idx].append(int(next_token[batch_idx].item()))
+
+            eos_id = getattr(self._paligemma_tokenizer, "eos_token_id", None) if self._paligemma_tokenizer else None
+            stop_flags: list[bool] = []
+            for batch_idx in range(bsize):
+                valid_len = int(write_pos[batch_idx].item())
+                if constrained_decoder is not None and constrained_decoder.is_complete(
+                    generated_suffixes[batch_idx]
+                ):
+                    stop_flags.append(True)
+                    continue
+                if self._paligemma_tokenizer is not None and valid_len > 0:
+                    token_list = curr_tokens[batch_idx, :valid_len].tolist()
+                    stop_flags.append(
+                        should_stop_subtask_decode(
+                            token_list, self._paligemma_tokenizer, eos_token_id=eos_id
+                        )
+                    )
+                else:
+                    stop_flags.append(False)
+            if stop_flags and all(stop_flags):
+                break
+
+        subtask_text = ""
+        if self._paligemma_tokenizer is not None and bsize >= 1:
+            valid_len = int(write_pos[0].item())
+            decoded_full = self._paligemma_tokenizer.decode(
+                curr_tokens[0, :valid_len].tolist(), skip_special_tokens=True
+            )
+            subtask_text = decoded_full.split("Action:")[-1].strip() if "Action:" in decoded_full else ""
+            if self.config.subtask_candidates:
+                if (
+                    self.config.subtask_candidate_match == "constrained"
+                    and constrained_decoder is not None
+                ):
+                    for candidate, path in zip(
+                        constrained_decoder.candidates,
+                        constrained_decoder.token_paths,
+                        strict=True,
+                    ):
+                        if generated_suffixes[0] == path:
+                            subtask_text = candidate
+                            break
+                    else:
+                        subtask_text = map_to_nearest_candidate(
+                            subtask_text, self.config.subtask_candidates
+                        )
+                elif self.config.subtask_candidate_match == "postprocess":
+                    subtask_text = map_to_nearest_candidate(subtask_text, self.config.subtask_candidates)
+
+        lang_att_masks = torch.zeros_like(curr_masks, dtype=torch.int32)
+        for batch_idx in range(bsize):
+            start = prefix_len[batch_idx].item()
+            end = write_pos[batch_idx].item()
+            if end > start:
+                lang_att_masks[batch_idx, start:end] = 1
+
+        prefix_cache = None
+        if use_kv_cache and past_key_values is not None and prefix_pad_masks is not None:
+            prefix_cache = (past_key_values, prefix_pad_masks)
+
+        return curr_tokens, curr_masks, subtask_text, lang_att_masks, prefix_cache
 
     @torch.no_grad()  # see openpi `sample_actions` (slightly adapted)
     def sample_actions(
@@ -785,9 +1330,19 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         masks,
         noise=None,
         num_steps=None,
+        *,
+        generate_subtask: bool = False,
         **kwargs: Unpack[ActionSelectKwargs],
-    ) -> Tensor:
+    ) -> tuple[Tensor, str | None]:
         """Do a full inference forward and compute the action."""
+        predicted_subtask: str | None = None
+        lang_att_masks = None
+        prefix_cache: tuple[object, Tensor] | None = None
+        if generate_subtask:
+            tokens, masks, predicted_subtask, lang_att_masks, prefix_cache = self.generate_subtask_tokens(
+                images, img_masks, tokens, masks
+            )
+
         if num_steps is None:
             num_steps = self.config.num_inference_steps
 
@@ -795,28 +1350,34 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         device = tokens.device
 
         if noise is None:
-            # Sample noise with padded dimension as expected by action_in_proj
             actions_shape = (
                 bsize,
                 self.config.chunk_size,
                 self.config.max_action_dim,
-            )  # Use config max_action_dim for internal processing
+            )
             noise = self.sample_noise(actions_shape, device)
 
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, tokens, masks)
-        prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
-        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+        if prefix_cache is not None:
+            past_key_values, prefix_pad_masks = prefix_cache
+            self.paligemma_with_expert.paligemma.model.language_model.config._attn_implementation = "eager"  # noqa: SLF001
+        else:
+            prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+                images, img_masks, tokens, masks, lang_att_masks=lang_att_masks
+            )
+            prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+            prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
 
-        prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)
-        self.paligemma_with_expert.paligemma.model.language_model.config._attn_implementation = "eager"  # noqa: SLF001
+            prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)
+            self.paligemma_with_expert.paligemma.model.language_model.config._attn_implementation = "eager"  # noqa: SLF001
 
-        _, past_key_values = self.paligemma_with_expert.forward(
-            attention_mask=prefix_att_2d_masks_4d,
-            position_ids=prefix_position_ids,
-            past_key_values=None,
-            inputs_embeds=[prefix_embs, None],
-            use_cache=True,
-        )
+            _, past_key_values = self.paligemma_with_expert.forward(
+                attention_mask=prefix_att_2d_masks_4d,
+                position_ids=prefix_position_ids,
+                past_key_values=None,
+                inputs_embeds=[prefix_embs, None],
+                use_cache=True,
+                adarms_cond=[None, None],
+            )
 
         dt = -1.0 / num_steps
 
@@ -854,7 +1415,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             if self.rtc_processor is not None and self.rtc_processor.is_debug_enabled():
                 self.rtc_processor.track(time=time, x_t=x_t, v_t=v_t)
 
-        return x_t
+        return x_t, predicted_subtask
 
     def denoise_step(
         self,
@@ -880,7 +1441,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         full_att_2d_masks_4d = self._prepare_attention_masks_4d(full_att_2d_masks)
         self.paligemma_with_expert.gemma_expert.model.config._attn_implementation = "eager"  # noqa: SLF001
 
-        past_key_values = copy.deepcopy(past_key_values)
+        past_key_values = clone_past_key_values(past_key_values)
         outputs_embeds, _ = self.paligemma_with_expert.forward(
             attention_mask=full_att_2d_masks_4d,
             position_ids=position_ids,
@@ -892,8 +1453,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         suffix_out = outputs_embeds[1]
         suffix_out = suffix_out[:, -self.config.chunk_size :]
-        suffix_out = suffix_out.to(dtype=torch.float32)
-        return self.action_out_proj(suffix_out)
+        return self._apply_action_out_proj(suffix_out)
 
 
 class PI05Policy(PreTrainedPolicy):
@@ -919,6 +1479,8 @@ class PI05Policy(PreTrainedPolicy):
         # Initialize the core PI05 model
         self.init_rtc_processor()
         self.model = PI05Pytorch(config, rtc_processor=self.rtc_processor)
+        self.last_predicted_subtask: str | None = None
+        self._train_step: int = 0
 
         # Enable gradient checkpointing if requested
         if config.gradient_checkpointing:
@@ -1091,11 +1653,6 @@ class PI05Policy(PreTrainedPolicy):
                 logging.warning(f"Skipping state_proj key in pi05 mode: {key}")
                 continue
 
-            # Handle vision tower embedding layer potential differences
-            if "patch_embedding" in key:
-                # Some checkpoints might have this, but current model expects different structure
-                logging.warning(f"Vision embedding key might need handling: {key}")
-
             if (
                 key == "model.paligemma_with_expert.paligemma.lm_head.weight"
                 or key == "paligemma_with_expert.paligemma.lm_head.weight"
@@ -1109,6 +1666,8 @@ class PI05Policy(PreTrainedPolicy):
         return fixed_state_dict
 
     def get_optim_params(self) -> dict:
+        if self.config.enable_subtask_loss and self.config.optimizer_lr_language is not None:
+            return dict(filter(lambda kv: kv[1].requires_grad, self.named_parameters()))
         return self.parameters()
 
     def reset(self):
@@ -1227,58 +1786,143 @@ class PI05Policy(PreTrainedPolicy):
         """Predict a chunk of actions given environment observations."""
         self.eval()
 
-        # Prepare inputs
         images, img_masks = self._preprocess_images(batch)
         tokens, masks = batch[f"{OBS_LANGUAGE_TOKENS}"], batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
 
-        # Sample actions using the model (pass through RTC kwargs, no separate state needed for PI05)
-        actions = self.model.sample_actions(images, img_masks, tokens, masks, **kwargs)
+        generate_subtask = (
+            self.config.enable_subtask_loss and self.config.subtask_inference
+        ) or self.config.hierarchical_inference
+        actions, predicted_subtask = self.model.sample_actions(
+            images,
+            img_masks,
+            tokens,
+            masks,
+            generate_subtask=generate_subtask,
+            **kwargs,
+        )
+        self.last_predicted_subtask = predicted_subtask
 
-        # Unpad actions to actual action dimension
         original_action_dim = self.config.output_features[ACTION].shape[0]
-        actions = actions[:, :, :original_action_dim]
+        return actions[:, :, :original_action_dim]
 
-        return actions
+    def _effective_subtask_weight(self) -> float:
+        """Ramp subtask loss weight after optional warmup (uses ``_train_step``)."""
+        base = self.config.subtask_loss_weight
+        step = self._train_step
+        if step < self.config.subtask_loss_warmup_steps:
+            return 0.0
+        if self.config.subtask_loss_ramp_steps > 0:
+            ramped = (step - self.config.subtask_loss_warmup_steps) / self.config.subtask_loss_ramp_steps
+            return base * min(1.0, ramped)
+        return base
+
+    def _effective_scheduled_sampling_prob(self) -> float:
+        """Ramp scheduled sampling probability after optional warmup (uses ``_train_step``)."""
+        max_prob = self.config.subtask_scheduled_sampling_max_prob
+        if max_prob is None:
+            max_prob = self.config.subtask_scheduled_sampling_prob
+        step = self._train_step
+        if step < self.config.subtask_scheduled_sampling_warmup_steps:
+            return 0.0
+        if self.config.subtask_scheduled_sampling_ramp_steps > 0:
+            ramped = (step - self.config.subtask_scheduled_sampling_warmup_steps) / (
+                self.config.subtask_scheduled_sampling_ramp_steps
+            )
+            return max_prob * min(1.0, ramped)
+        return max_prob
 
     def forward(self, batch: dict[str, Tensor], reduction: str = "mean") -> tuple[Tensor, dict]:
-        """Run the batch through the model and compute the loss for training.
+        """Run the batch through the model and compute the loss for training."""
+        if getattr(self, "training", False):
+            self._train_step += 1
 
-        Args:
-            batch: Training batch containing observations and actions.
-            reduction: How to reduce the loss. Options:
-                - "mean": Return scalar mean loss (default, backward compatible)
-                - "none": Return per-sample losses of shape (batch_size,) for RA-BC weighting
-        """
-        # Prepare inputs
-        images, img_masks = self._preprocess_images(batch)
         tokens, masks = batch[f"{OBS_LANGUAGE_TOKENS}"], batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
+
+        token_ar_mask = batch.get(OBS_LANGUAGE_TOKEN_AR_MASK)
+        token_loss_mask = batch.get(OBS_LANGUAGE_TOKEN_LOSS_MASK)
+        if self.config.enable_subtask_loss:
+            if token_loss_mask is None:
+                raise ValueError(
+                    f"PI05 subtask training requires {OBS_LANGUAGE_TOKEN_LOSS_MASK} in the batch. "
+                    "Ensure the dataset provides a 'subtask' column and enable_subtask_loss=true."
+                )
+            supervised = token_loss_mask & masks
+            if not supervised.any():
+                raise ValueError(
+                    "PI05 subtask training received an empty subtask loss mask. "
+                    "Ensure batches include a non-empty 'subtask' field when enable_subtask_loss=true."
+                )
+
+        images, img_masks = self._preprocess_images(batch)
 
         actions = self.prepare_action(batch)
 
         noise = self.model.sample_noise(actions.shape, actions.device)
         time = self.model.sample_time(actions.shape[0], actions.device)
 
-        # Compute loss (no separate state needed for PI05)
-        losses = self.model.forward(images, img_masks, tokens, masks, actions, noise, time)
+        train_mode = self.config.subtask_train_mode
+        compute_action_loss = train_mode != "subtask_only"
+        compute_subtask_loss = (
+            self.config.enable_subtask_loss
+            and train_mode != "action_only"
+            and token_loss_mask is not None
+        )
+        scheduled_sampling_prob = (
+            self._effective_scheduled_sampling_prob()
+            if getattr(self, "training", False) and self.config.enable_subtask_loss and compute_action_loss
+            else 0.0
+        )
 
-        # Truncate losses to actual action dimensions
+        losses, subtask_loss = self.model.forward(
+            images,
+            img_masks,
+            tokens,
+            masks,
+            actions,
+            noise,
+            time,
+            token_ar_mask=token_ar_mask,
+            token_loss_mask=token_loss_mask if compute_subtask_loss else None,
+            scheduled_sampling_prob=scheduled_sampling_prob,
+            compute_action_loss=compute_action_loss,
+        )
+
         original_action_dim = self.config.output_features[ACTION].shape[0]
         losses = losses[:, :, :original_action_dim]
 
-        loss_dict = {
+        loss_dict: dict = {
             "loss_per_dim": losses.mean(dim=[0, 1]).detach().cpu().numpy().tolist(),
         }
+        if subtask_loss is not None:
+            loss_dict["subtask_loss"] = subtask_loss.mean().item()
+
+        subtask_weight = self._effective_subtask_weight() if compute_subtask_loss else 0.0
+        loss_dict["subtask_loss_weight_effective"] = subtask_weight
+        if compute_action_loss and self.config.enable_subtask_loss:
+            loss_dict["subtask_scheduled_sampling_prob_effective"] = scheduled_sampling_prob
 
         if reduction == "none":
-            # Return per-sample losses (B,) by averaging over time and action dims
             per_sample_loss = losses.mean(dim=(1, 2))
+            if subtask_loss is not None and compute_subtask_loss and subtask_weight > 0.0:
+                per_sample_loss = per_sample_loss + subtask_weight * subtask_loss
             loss_dict["loss"] = per_sample_loss.mean().item()
             return per_sample_loss, loss_dict
+
+        action_loss = losses.mean()
+        loss_dict["action_loss"] = action_loss.item()
+        if subtask_loss is not None and action_loss.item() > 0:
+            loss_dict["action_subtask_loss_ratio"] = (
+                action_loss.item() / max(subtask_loss.mean().item(), 1e-8)
+            )
+
+        if train_mode == "subtask_only" and subtask_loss is not None:
+            loss = subtask_weight * subtask_loss.mean()
+        elif train_mode == "action_only" or not compute_subtask_loss or subtask_loss is None:
+            loss = action_loss
         else:
-            # Default: return scalar mean loss
-            loss = losses.mean()
-            loss_dict["loss"] = loss.item()
-            return loss, loss_dict
+            loss = action_loss + subtask_weight * subtask_loss.mean()
+        loss_dict["loss"] = loss.item()
+        return loss, loss_dict
 
     def _get_default_peft_targets(self) -> dict[str, any]:
         """Return default PEFT target modules for PI0.5 fine-tuning."""

@@ -15,8 +15,7 @@
 """
 Replay a LeRobot dataset episode on dual CRP arms.
 
-Default (``--right_joint_backend=auto``): left ``set_GJs(GJ10)`` + right
-``set_GJs_second(GJ20)`` (native CrpRobotPy on ip2).
+Default: left ``set_GJs(GJ10)`` + right ``set_GJs_second(GJ20)`` (native CrpRobotPy on ip2).
 
 Before motion: GP lock + teach-pendant program running (solid green).
 
@@ -47,53 +46,23 @@ Stop ``lerobot-crp-tele-dual`` / ``lerobot-crp-record-dual`` before replay.
 
 import logging
 import sys
-from dataclasses import asdict, dataclass, field
-from pathlib import Path
-from pprint import pformat
 
 from lerobot.configs import parser
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.robots import make_robot_from_config
-from lerobot.robots.crp_arm_dual.config_crp_arm_dual import CRPArmDualConfig
 from lerobot.robots.crp_arm_dual.crp_arm_dual import CRPArmDual
 from lerobot.robots.crp_arm_dual.sdk import exit_process_after_dual_disconnect
 from lerobot.scripts.crp_gp.action_executor import (
     CrpDualGjExecutor,
     CrpDualGjExecutorConfig,
-    RightJointBackend,
+    replay_episode_crp_dual,
 )
-from lerobot.scripts.crp_gp.config import TeleoperateDualCRPConfig, _default_robot_for_teleop
+from lerobot.scripts.crp_gp.config import ReplayDualCRPConfig, TeleoperateDualCRPConfig
 from lerobot.scripts.crp_gp.loop import lock_gps_to_current_tcp, prepare_dual_gp_session
-from lerobot.scripts.crp_gp.replay import replay_episode_crp_dual
 from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.utils import init_logging, log_say
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass
-class CrpDatasetReplayConfig:
-    repo_id: str = "user/20260615_gyl_1"
-    episode: int = 0
-    root: str | Path | None = None
-    # None = use dataset meta fps (typically 16 for CRP dual record).
-    fps: float | None = None
-
-
-@dataclass
-class ReplayDualCRPConfig:
-    robot: CRPArmDualConfig = field(default_factory=_default_robot_for_teleop)
-    dataset: CrpDatasetReplayConfig = field(default_factory=CrpDatasetReplayConfig)
-    gj_register_left: int = 10
-    gj_register_right: int = 20
-    gj_trajectory_group_size: int = 5
-    max_joint_delta_deg: float | None = 5.0
-    speed_ratio: int | None = 20
-    gp_lock_on_exit: bool = True
-    gp_lock_on_start: bool = False
-    right_joint_backend: str = "auto"
-    gp_align_delay_s: float = 5.0
-    play_sounds: bool = True
 
 
 def _resolve_fps(dataset: LeRobotDataset, cfg_fps: float | None) -> float:
@@ -105,7 +74,6 @@ def _resolve_fps(dataset: LeRobotDataset, cfg_fps: float | None) -> float:
 @parser.wrap()
 def replay_dual_crp(cfg: ReplayDualCRPConfig) -> None:
     init_logging()
-    logger.debug(pformat(asdict(cfg)))
 
     robot = make_robot_from_config(cfg.robot)
     if not isinstance(robot, CRPArmDual):
@@ -123,7 +91,6 @@ def replay_dual_crp(cfg: ReplayDualCRPConfig) -> None:
         gj_register_right=cfg.gj_register_right,
         gj_trajectory_group_size=cfg.gj_trajectory_group_size,
         max_joint_delta_deg=cfg.max_joint_delta_deg,
-        right_joint_backend=RightJointBackend(cfg.right_joint_backend),
         gp_align_delay_s=cfg.gp_align_delay_s,
     )
     executor = CrpDualGjExecutor(robot, executor_cfg)

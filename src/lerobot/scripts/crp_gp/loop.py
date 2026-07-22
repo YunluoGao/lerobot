@@ -7,7 +7,7 @@ from collections.abc import Callable
 
 from lerobot.model.kinematics import RobotKinematics
 from lerobot.robots.crp_arm_dual.crp_arm_dual import CRPArmDual
-from lerobot.robots.crp_arm_dual.crp_ui import GRIPPER_UI_OPEN
+from lerobot.robots.crp_arm_dual.config_crp_arm_dual import GRIPPER_UI_OPEN
 from lerobot.teleoperators import Teleoperator
 from lerobot.utils.robot_utils import precise_sleep
 

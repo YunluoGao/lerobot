@@ -143,11 +143,14 @@ lerobot-train \
 
 # GJ 回放
 lerobot-crp-replay-dual \
-  --dataset.repo_id=user/20260626_gyl_dual_merged \
-  --dataset.episode=120 \
+  --dataset.repo_id=user/gyl_duo_arm_mixture_subtask \
+  --dataset.episode=30 \
   --max_joint_delta_deg=10 \
-  --speed_ratio=20 \
-  --gp_align_delay_s=5
+  --speed_ratio=10 \
+  --gp_align_delay_s=3
+
+# 查看loss曲线（loss_curve.png + loss_history.csv）
+python scripts/plot_wandb_offline.py outputs/train/act_20260626_gyl_fixed/wandb/latest-run
 
 # 策略部署
 ## act
@@ -172,12 +175,6 @@ lerobot-crp-deploy-dual \
   --gp_align_delay_s=5
 
 ## smolvla
-# 改 task 内容
-# lerobot-edit-dataset \
-#   --repo_id=user/20260622_gyl_merged \
-#   --root=/home/crp/.cache/huggingface/lerobot/user/20260622_gyl_merged \
-#   --operation.type=modify_tasks \
-#   --operation.new_task="Dual-arm assembly: right seats part in center yellow box; left rotates gray top 90deg CW, lifts with box to left base, releases."
 lerobot-crp-deploy-dual \
     --policy.path=outputs/train/smolvla_20260624_gyl/checkpoints/last/pretrained_model \
     --policy.n_action_steps=30 \
@@ -189,8 +186,21 @@ lerobot-crp-deploy-dual \
     --play_sounds=false \
     --gp_align_delay_s=5
 
-# 查看loss曲线（loss_curve.png + loss_history.csv）
-python scripts/plot_wandb_offline.py outputs/train/act_20260626_gyl_fixed/wandb/latest-run
+## pi05
+conda activate lerobot_pi05
+
+lerobot-crp-deploy-dual \
+    --policy.path=outputs/train/pi05_subtask/checkpoints/080000/pretrained_model \
+    --policy.compile_model=false \
+    --policy.n_action_steps=50 \
+    --single_task="Dual-arm assembly: right seats part in center yellow box; left rotates gray top 90deg CW, lifts with box to left base, releases." \
+    --fps=16 \
+    --duration_s=null \
+    --max_joint_delta_deg=20 \
+    --speed_ratio=25 \
+    --gp_align_delay_s=3 \
+    --play_sounds=false
+
 ```
 
 改代码或首次克隆后刷新 CLI：`pip install -e ".[crp-dual-arm]"`
@@ -301,7 +311,6 @@ lerobot-crp-replay-dual \
   --gj_trajectory_group_size=5 \
   --max_joint_delta_deg=5 \
   --speed_ratio=20 \
-  --right_joint_backend=auto \
   --gp_align_delay_s=5 \
   --gp_lock_on_start=false \
   --gp_lock_on_exit=true \
@@ -327,7 +336,6 @@ lerobot-crp-deploy-dual \
   --max_joint_delta_deg=3 \
   --speed_ratio=10 \
   --gp_align_delay_s=5 \
-  --right_joint_backend=auto \
   --gripper_ui_probe=true \
   --gripper_ui_probe_hz=1.0 \
   --gripper_ui50_close_threshold=100 \
@@ -351,17 +359,18 @@ lerobot-crp-deploy-dual --help
 
 | 路径 | 作用 |
 | ---- | ---- |
-| `src/lerobot/scripts/crp_gp/config.py` | 双臂 CRP 配置（含 `CalibrateZDualConfig`） |
-| `src/lerobot/scripts/crp_gp/z_floor_calib.py` | Z 标定 JSON 读写 |
+| `src/lerobot/scripts/crp_gp/config.py` | 双臂 CRP 配置（tele/record/replay/deploy + Z-floor JSON） |
+| `src/lerobot/scripts/crp_gp/record.py` | 录制控制环 / 热键 / reset（入口编排在 CLI） |
 | `src/lerobot/scripts/lerobot_crp_calibrate_z_dual.py` | Z 下限标定 CLI |
 | `src/lerobot/scripts/lerobot_crp_tele_dual.py` | 遥操作 CLI |
-| `src/lerobot/scripts/lerobot_crp_record_dual.py` | 录制 CLI |
+| `src/lerobot/scripts/lerobot_crp_record_dual.py` | 录制 CLI（会话编排） |
 | `src/lerobot/scripts/lerobot_crp_replay_dual.py` | 数据集 GJ 回放 CLI |
 | `src/lerobot/scripts/lerobot_crp_deploy_dual.py` | ACT 等策略 GJ 部署 CLI |
 | `src/lerobot/scripts/crp_gp/` | GP 环、录制、deploy、配置 |
 | `src/lerobot/robots/crp_arm_dual/` | CRP 双臂 Robot |
 | `third_party/CrpRobotPy/` | 厂商 SDK |
 | `third_party/README.md` | CrpRobotPy 说明 |
+| `$HF_LEROBOT_HOME/models/SO101/` | SO101 URDF + meshes（本机缓存，不进 git） |
 
 ---
 
@@ -374,10 +383,19 @@ lerobot-crp-deploy-dual --help
 | 训练 | 另装 `pip install -e ".[training]"` |
 | CrpRobotPy | 从 `~/python_C++/CrpRobotPy` 编译，部署 `CrpRobotPy.so` |
 | UI 探针 | `bash src/lerobot/robots/crp_arm_dual/getui_probe/build.sh` |
+| SO101 URDF | 放在 `$HF_LEROBOT_HOME/models/SO101/`（与标定同属缓存树；见下） |
 
 ```bash
 cd ~/lerobot
 conda activate lerobot_duo_arm
 pip install -e ".[crp-dual-arm]"
 pip install -e ".[training]"
+
+# SO101 主臂 FK 模型（$HF_LEROBOT_HOME/models/SO101/；也可 export SO101_URDF=...）
+mkdir -p ~/.cache/huggingface/lerobot/models/SO101
+cp -a /path/to/so101_new_calib.urdf ~/.cache/huggingface/lerobot/models/SO101/
+cp -a /path/to/assets ~/.cache/huggingface/lerobot/models/SO101/
+# 例：从另一份 checkout 拷贝
+# cp -a ~/ego/lerobot/third_party/SO101/{so101_new_calib.urdf,assets} \
+#   ~/.cache/huggingface/lerobot/models/SO101/
 ```

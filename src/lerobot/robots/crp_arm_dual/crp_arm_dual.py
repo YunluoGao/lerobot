@@ -23,7 +23,8 @@ One ``CrpRobotPy`` session, two controllers:
 
 SDK calls are serialized with a lock. TCP reads are for startup alignment only; do not poll
 ``get_observation`` / ``read_end_pose_*`` in a tight teleop loop (dual-session instability).
-Gripper: UI50 open; UI51–54 motion limits; avoid reading UI56–58 from Python.
+Gripper command: UI50 open; UI51–54 motion limits. Speed/torque feedback (UI57/UI58) and
+position feedback (UI56) are read via ``crp_getui_probe`` / ``get_ui_*``, not in the teleop hot path.
 """
 
 import logging
@@ -36,14 +37,13 @@ from lerobot.cameras.utils import make_cameras_from_configs
 from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
 
 from ..robot import Robot
-from .config_crp_arm_dual import CRPArmDualConfig
-from .crp_ui import (
+from .config_crp_arm_dual import (
+    CRPArmDualConfig,
     GRIPPER_UI_ACC,
     GRIPPER_UI_DCC,
     GRIPPER_UI_OPEN,
     GRIPPER_UI_SPEED,
     GRIPPER_UI_TORQUE,
-    GRIPPER_UI_TRIGGER,
 )
 from .sdk import (
     ensure_crp_sdk_ld_path,
@@ -392,11 +392,6 @@ class CRPArmDual(Robot):
         with self._sdk_lock:
             return bool(fn(int(start_index), joints_matrix))
 
-    def movej_first(self, joints: list[float]) -> bool:
-        with self._sdk_lock:
-            self.crp_arm_robot.movej([float(v) for v in joints])
-        return True
-
     def send_action(self, action: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedError(
             "Use send_GPs_first / send_GPs_second, not movej via send_action."
@@ -431,48 +426,6 @@ class CRPArmDual(Robot):
         with self._sdk_lock:
             return bool(self.crp_arm_robot.set_GPs_second(start_index, gp_points))
 
-    def send_dual_gp_stream(
-        self,
-        *,
-        left_gp: list[float] | None,
-        right_gp: list[float] | None,
-        gp_index_left: int,
-        gp_index_right: int,
-    ) -> tuple[bool | None, bool | None]:
-        """One GP point per arm per tick (matches ``send_gp_tick`` / teleop loop)."""
-        with self._sdk_lock:
-            crp = self.crp_arm_robot
-            if not crp.is_connected():
-                return None, None
-            if hasattr(crp, "is_connected_second") and callable(crp.is_connected_second):
-                if not crp.is_connected_second():
-                    return None, None
-            ok_left: bool | None = None
-            ok_right: bool | None = None
-            if left_gp is not None:
-                ok_left = bool(crp.set_GPs(int(gp_index_left), [list(left_gp)]))
-            if right_gp is not None:
-                ok_right = bool(crp.set_GPs_second(int(gp_index_right), [list(right_gp)]))
-            return ok_left, ok_right
-
-    def send_dual_gp_init(
-        self,
-        *,
-        left_gp: list[float],
-        right_gp: list[float],
-        gp_index_left: int,
-        gp_index_right: int,
-        point_count: int = 5,
-    ) -> tuple[bool, bool]:
-        """Prime GP buffers with ``point_count`` identical poses (teleop episode start)."""
-        left_pts = [list(left_gp) for _ in range(max(1, int(point_count)))]
-        right_pts = [list(right_gp) for _ in range(max(1, int(point_count)))]
-        with self._sdk_lock:
-            crp = self.crp_arm_robot
-            ok_left = bool(crp.set_GPs(int(gp_index_left), left_pts))
-            ok_right = bool(crp.set_GPs_second(int(gp_index_right), right_pts))
-        return ok_left, ok_right
-
     def send_gp_tick(
         self,
         left: Any | None,
@@ -493,30 +446,6 @@ class CRPArmDual(Robot):
             if right is not None:
                 ok_right = bool(crp.set_GPs_second(right.gp_index, [right.command_gp]))
             return ok_left, ok_right
-
-    def get_ui_count_first(self) -> int | None:
-        fn = getattr(self.crp_arm_robot, "get_ui_count_first", None)
-        if fn is None:
-            return None
-        try:
-            with self._sdk_lock:
-                count = int(fn())
-            return count if count >= 0 else None
-        except Exception as exc:
-            logger.debug("get_ui_count_first failed: %s", exc)
-            return None
-
-    def get_ui_count_second(self) -> int | None:
-        fn = getattr(self.crp_arm_robot, "get_ui_count_second", None)
-        if fn is None:
-            return None
-        try:
-            with self._sdk_lock:
-                count = int(fn())
-            return count if count >= 0 else None
-        except Exception as exc:
-            logger.debug("get_ui_count_second failed: %s", exc)
-            return None
 
     def _set_ui(self, arm: str, index: int, value: int) -> bool:
         fn = getattr(self.crp_arm_robot, f"set_ui_{arm}", None)
@@ -565,9 +494,3 @@ class CRPArmDual(Robot):
 
     def set_gripper_open_second(self, open_0_255: int) -> bool:
         return self._set_ui("second", GRIPPER_UI_OPEN, int(open_0_255))
-
-    def set_gripper_trigger_first(self, value: int = 1) -> bool:
-        return self._set_ui("first", GRIPPER_UI_TRIGGER, int(value))
-
-    def set_gripper_trigger_second(self, value: int = 1) -> bool:
-        return self._set_ui("second", GRIPPER_UI_TRIGGER, int(value))

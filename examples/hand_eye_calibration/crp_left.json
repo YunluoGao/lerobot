@@ -1,0 +1,31 @@
+{
+  "robot": {
+    "type": "crp_arm",
+    "id": "lab_arm_01",
+    "port": "192.168.0.100",
+    "cameras": {
+      "top": {
+        "type": "orbbec",
+        "serial_number": "CP0BB53000A0",
+        "width": 640,
+        "height": 480,
+        "fps": 30,
+        "warmup_s": 2
+      },
+      "wrist": {
+        "type": "intelrealsense",
+        "serial_number_or_name": "218622273151",
+        "width": 848,
+        "height": 480,
+        "fps": 30,
+        "warmup_s": 2
+      }
+    }
+  },
+  "board_config_path": "examples/hand_eye_calibration/charuco_board.json",
+  "robot_pose_frame": "world",
+  "outputs": {
+    "base_dir": "outputs/hand_eye_calibration",
+    "experiment": "left_arm_v1"
+  }
+}

@@ -13,29 +13,24 @@
 # limitations under the License.
 
 """
-Dual SO leader teleoperation for dual CRP arms (thin CLI wrapper).
+Dual SO leader teleoperation for dual CRP arms.
 
-Core reusable logic lives in:
-  - ``lerobot.scripts.crp_gp.config``
-  - ``lerobot.scripts.crp_gp.loop``
-  - ``lerobot.scripts.crp_gp.mappers``
-  - ``lerobot.scripts.crp_gp.ui_probe``
+Connects bi-SO leader + CRP dual, runs the GP teleop loop, locks GP on exit.
+Reusable pieces: ``crp_gp.config`` / ``loop`` / ``mappers`` / ``ui_probe``.
 """
 
 import logging
-from dataclasses import asdict
-from pprint import pformat
 
 from lerobot.configs import parser
 from lerobot.model.kinematics import RobotKinematics
 from lerobot.robots import make_robot_from_config
-from lerobot.scripts.crp_gp.config import TeleoperateDualCRPConfig
+from lerobot.robots.crp_arm_dual.crp_arm_dual import CRPArmDual
+from lerobot.robots.crp_arm_dual.sdk import exit_process_after_dual_disconnect
+from lerobot.scripts.crp_gp.config import TeleoperateDualCRPConfig, apply_z_floor_calib
 from lerobot.scripts.crp_gp.loop import TARGET_FRAME_NAME, lock_gps_to_current_tcp, teleop_loop_crp_dual
 from lerobot.scripts.crp_gp.mappers.so101_urdf import SO101_ARM_MOTOR_NAMES, resolve_so101_urdf_path
 from lerobot.scripts.crp_gp.ui_probe import GripperUiProbeManager, apply_ui_probe_connect_policy
-from lerobot.scripts.crp_gp.z_floor_calib import apply_z_floor_calib
 from lerobot.teleoperators import make_teleoperator_from_config
-from lerobot.robots.crp_arm_dual.sdk import exit_process_after_dual_disconnect
 from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.utils import init_logging
 
@@ -46,10 +41,11 @@ logger = logging.getLogger(__name__)
 def teleoperate_dual(cfg: TeleoperateDualCRPConfig) -> None:
     init_logging()
     apply_z_floor_calib(cfg)
-    logger.debug(pformat(asdict(cfg)))
 
     teleop = make_teleoperator_from_config(cfg.teleop)
     robot = make_robot_from_config(cfg.robot)
+    if not isinstance(robot, CRPArmDual):
+        raise TypeError(f"Expected CRPArmDual, got {type(robot)}")
 
     ui_probe: GripperUiProbeManager | None = None
     if cfg.gripper_ui_probe:

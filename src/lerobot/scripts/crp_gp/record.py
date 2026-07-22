@@ -42,7 +42,6 @@ if TYPE_CHECKING:
     from lerobot.processor import RobotProcessorPipeline
     from lerobot.robots.crp_arm_dual.crp_arm_dual import CRPArmDual
     from lerobot.teleoperators import Teleoperator
-    from lerobot.types import RobotObservation
 
 logger = logging.getLogger(__name__)
 
@@ -436,3 +435,4 @@ def record_loop_crp_dual(
         )
 
     return RecordLoopResult(total_recorded_frames, aborted=False)
+

@@ -35,6 +35,40 @@ F = TypeVar("F", bound=Callable[..., object])
 PATH_KEY = "path"
 PLUGIN_DISCOVERY_SUFFIX = "discover_packages_path"
 
+
+def _resolve_config_argtype(fn: Callable[..., Any]) -> type:
+    """Return the concrete type of ``fn``'s first parameter (draccus config).
+
+    Prefer a live class annotation so we never call ``typing.get_type_hints(fn)``,
+    which evaluates *every* parameter and breaks when a later arg uses a
+    ``TYPE_CHECKING``-only name (e.g. ``Accelerator`` on ``lerobot_train.train``).
+
+    String / postponed annotations (``from __future__ import annotations``, as in
+    hand-eye calibration) are evaluated only for this first parameter in
+    ``fn.__globals__``.
+    """
+    argspec = inspect.getfullargspec(fn)
+    if not argspec.args:
+        raise TypeError(f"{fn.__qualname__} has no positional parameters")
+    name = argspec.args[0]
+    if name not in argspec.annotations:
+        raise TypeError(f"{fn.__qualname__} missing type annotation for '{name}'")
+    ann = argspec.annotations[name]
+    if isinstance(ann, type):
+        return ann
+    if isinstance(ann, str):
+        resolved = eval(ann, fn.__globals__, None)  # noqa: S307 — annotation from function source
+        if isinstance(resolved, type):
+            return resolved
+        raise TypeError(
+            f"{fn.__qualname__} parameter '{name}' annotation {ann!r} resolved to "
+            f"{type(resolved).__name__}, expected a type"
+        )
+    raise TypeError(
+        f"{fn.__qualname__} parameter '{name}' annotation {ann!r} is not a type "
+        f"(got {type(ann).__name__})"
+    )
+
 # Storage for path args extracted from YAML/JSON config files, so that
 # get_path_arg() can find them even when they weren't passed via CLI.
 _config_path_args: dict[str, str] = {}
@@ -285,8 +319,7 @@ def wrap(config_path: Path | None = None) -> Callable[[F], F]:
     def wrapper_outer(fn: F) -> F:
         @wraps(fn)
         def wrapper_inner(*args: Any, **kwargs: Any) -> Any:
-            argspec = inspect.getfullargspec(fn)
-            argtype = argspec.annotations[argspec.args[0]]
+            argtype = _resolve_config_argtype(fn)
             if len(args) > 0 and type(args[0]) is argtype:
                 cfg = args[0]
                 args = args[1:]

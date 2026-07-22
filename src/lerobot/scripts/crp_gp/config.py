@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import json
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Protocol
 
 from lerobot.cameras import CameraConfig
 from lerobot.cameras.orbbec.configuration_orbbec import OrbbecCameraConfig
 from lerobot.cameras.realsense.configuration_realsense import RealSenseCameraConfig
 from lerobot.configs.dataset import DatasetRecordConfig
+from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.video import VideoEncoderConfig
 from lerobot.robots.crp_arm_dual.config_crp_arm_dual import CRPArmDualConfig
 from lerobot.teleoperators.bi_so_leader.config_bi_so_leader import BiSOLeaderConfig
@@ -14,6 +20,8 @@ from lerobot.teleoperators.so_leader.config_so_leader import SOLeaderConfig
 from lerobot.utils.constants import HF_LEROBOT_CALIBRATION, TELEOPERATORS
 
 from .mappers.so101_urdf import CrpGPAlignState
+
+logger = logging.getLogger(__name__)
 
 # GP / UI50 teleop loop rate during record (dataset.fps is the write cadence).
 CRP_RECORD_CONTROL_FPS = 80
@@ -27,10 +35,111 @@ DEFAULT_DATASET_REPO_ID = "user/date_name_ordinal"
 JOINT_POS_KEYS: tuple[str, ...] = tuple(
     f"{prefix}_j{i}.pos" for prefix in ("left", "right") for i in range(1, 7)
 )
-OBS_UI_KEYS: tuple[str, ...] = tuple(
-    f"{arm}_ui{idx}" for arm in ("left", "right") for idx in (50, 57, 58)
-)  # keep aligned with record_utils.UI_OBS_READ_SPEC (UI50 open + UI57/58 feedback)
+# Obs UI: ui50←action; ui57 speed feedback; ui58 torque. Keep aligned with finalize_obs_ui().
+OBS_UI_KEYS: tuple[str, ...] = (
+    "left_ui50",
+    "left_ui57",
+    "left_ui58",
+    "right_ui50",
+    "right_ui57",
+    "right_ui58",
+)
 ACTION_UI_KEYS: tuple[str, ...] = ("left_ui50", "right_ui50")
+# Deploy-only: zero right-arm ui58 below this (post-reinstall idle ~6–11). Record/train leave raw.
+RIGHT_UI58_NOISE_FLOOR: float = 15.0
+
+CRP_DUAL_Z_FLOOR_CALIB_FILENAME = "crp_dual_z_floor.json"
+
+
+def default_z_floor_calib_path() -> Path:
+    return HF_LEROBOT_CALIBRATION / CRP_DUAL_Z_FLOOR_CALIB_FILENAME
+
+
+@dataclass(frozen=True)
+class ZFloorCalibData:
+    left_z_floor_mm: float
+    right_z_floor_mm: float
+    left_sampled_z_mm: float | None = None
+    right_sampled_z_mm: float | None = None
+
+
+def _round_mm(value: float) -> float:
+    return round(float(value), 1)
+
+
+def save_z_floor_calib(
+    *,
+    left_z_floor_mm: float,
+    right_z_floor_mm: float,
+    left_sampled_z_mm: float | None = None,
+    right_sampled_z_mm: float | None = None,
+    path: Path | None = None,
+) -> Path:
+    out_path = path or default_z_floor_calib_path()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "left_z_floor_mm": _round_mm(left_z_floor_mm),
+        "right_z_floor_mm": _round_mm(right_z_floor_mm),
+        "left_sampled_z_mm": _round_mm(left_sampled_z_mm) if left_sampled_z_mm is not None else None,
+        "right_sampled_z_mm": _round_mm(right_sampled_z_mm) if right_sampled_z_mm is not None else None,
+        "updated_at": datetime.now(UTC).isoformat(),
+    }
+    out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    logger.info("Saved Z floor calibration to %s", out_path)
+    return out_path
+
+
+def load_z_floor_calib(path: Path | None = None) -> ZFloorCalibData | None:
+    p = path or default_z_floor_calib_path()
+    if not p.is_file():
+        return None
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Failed to read Z floor calibration %s: %s", p, exc)
+        return None
+    if not isinstance(raw, dict):
+        logger.warning("Invalid Z floor calibration (not a JSON object): %s", p)
+        return None
+    try:
+        return ZFloorCalibData(
+            left_z_floor_mm=_round_mm(raw["left_z_floor_mm"]),
+            right_z_floor_mm=_round_mm(raw["right_z_floor_mm"]),
+            left_sampled_z_mm=(
+                _round_mm(raw["left_sampled_z_mm"]) if raw.get("left_sampled_z_mm") is not None else None
+            ),
+            right_sampled_z_mm=(
+                _round_mm(raw["right_sampled_z_mm"]) if raw.get("right_sampled_z_mm") is not None else None
+            ),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        logger.warning("Invalid Z floor calibration fields in %s: %s", p, exc)
+        return None
+
+
+class DualZFloorCfg(Protocol):
+    left: Any
+    right: Any
+    use_z_floor_calib: bool
+
+
+def apply_z_floor_calib(cfg: DualZFloorCfg, *, path: Path | None = None) -> bool:
+    """Override ``cfg.left/right.z_floor_mm`` when the calib file exists (if enabled)."""
+    if not cfg.use_z_floor_calib:
+        return False
+    calib_path = path or default_z_floor_calib_path()
+    data = load_z_floor_calib(calib_path)
+    if data is None:
+        return False
+    cfg.left.z_floor_mm = data.left_z_floor_mm
+    cfg.right.z_floor_mm = data.right_z_floor_mm
+    logger.debug(
+        "Loaded Z floor from %s: left=%.1f mm, right=%.1f mm",
+        calib_path,
+        data.left_z_floor_mm,
+        data.right_z_floor_mm,
+    )
+    return True
 
 
 def _legacy_so101_calibration_dir():
@@ -243,6 +352,78 @@ class RecordDualCRPConfig:
     play_sounds: bool = True
     resume: bool = False
     use_z_floor_calib: bool = True
+
+
+@dataclass
+class CrpDatasetReplayConfig:
+    """Dataset slice for ``lerobot-crp-replay-dual``."""
+
+    repo_id: str = "user/20260615_gyl_1"
+    episode: int = 0
+    root: str | Path | None = None
+    # None = use dataset meta fps (typically 16 for CRP dual record).
+    fps: float | None = None
+
+
+@dataclass
+class ReplayDualCRPConfig:
+    """CLI config for dual CRP GJ dataset replay."""
+
+    robot: CRPArmDualConfig = field(default_factory=_default_robot_for_teleop)
+    dataset: CrpDatasetReplayConfig = field(default_factory=CrpDatasetReplayConfig)
+    gj_register_left: int = 10
+    gj_register_right: int = 20
+    gj_trajectory_group_size: int = 5
+    max_joint_delta_deg: float | None = 5.0
+    speed_ratio: int | None = 20
+    gp_lock_on_exit: bool = True
+    gp_lock_on_start: bool = False
+    gp_align_delay_s: float = 5.0
+    play_sounds: bool = True
+
+
+@dataclass
+class DeployDualCRPConfig:
+    """CLI config for dual CRP policy deploy (GJ10 / set_GJs_second GJ20)."""
+
+    robot: CRPArmDualConfig = field(default_factory=_default_robot_for_record)
+    policy: PreTrainedConfig | None = None
+    single_task: str = "assemble"
+    rename_map: dict[str, str] = field(default_factory=dict)
+    fps: float = 4.0
+    duration_s: float | None = 60.0
+    gj_register_left: int = 10
+    gj_register_right: int = 20
+    gj_trajectory_group_size: int = 5
+    max_joint_delta_deg: float | None = 3.0
+    speed_ratio: int | None = 10
+    gp_lock_on_exit: bool = True
+    gp_align_delay_s: float = 5.0
+    gripper_ui_probe: bool = True
+    gripper_ui_probe_hz: float = 1.0
+    # Policy UI50 below this value is sent as 0 (fully closed). null disables remapping.
+    gripper_ui50_close_threshold: int | None = 100
+    # Overwrite near-zero-std observation.state dims with train mean (avoids MEAN_STD blow-up).
+    clamp_constant_state_dims: bool = True
+    play_sounds: bool = True
+
+    def __post_init__(self) -> None:
+        from lerobot.configs import parser
+
+        policy_path = parser.get_path_arg("policy")
+        if policy_path:
+            cli_overrides = parser.get_cli_overrides("policy")
+            self.policy = PreTrainedConfig.from_pretrained(policy_path, cli_overrides=cli_overrides)
+            self.policy.pretrained_path = Path(policy_path)
+        if self.policy is None:
+            raise ValueError(
+                "Deploy requires --policy.path=outputs/.../checkpoints/last/pretrained_model"
+            )
+        ensure_crp_dual_default_cameras(self.robot)
+
+    @classmethod
+    def __get_path_fields__(cls) -> list[str]:
+        return ["policy"]
 
 
 def teleop_cfg_from_record(record_cfg: RecordDualCRPConfig) -> TeleoperateDualCRPConfig:

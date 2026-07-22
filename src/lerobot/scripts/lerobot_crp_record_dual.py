@@ -17,13 +17,14 @@ Record a LeRobot dataset for dual CRP arms (GP teleop @ 80Hz, write @ dataset.fp
 
 Cameras: configure any subset of ``top``, ``left_wrist``, ``right_wrist`` on ``--robot.cameras``
 (only include devices that enumerate successfully).
-Observation: CRP joints + UI50/57/58 (read-only feedback) + images.
+Observation: CRP joints + obs UI (ui50 from action, ui57 speed, ui58 torque; record keeps
+raw torque; deploy floors right_ui58 below 15 to 0) + images.
 Action: CRP joints + UI50 only.
+
+Per-tick recording loop helpers live in ``lerobot.scripts.crp_gp.record``.
 """
 
 import logging
-from dataclasses import asdict
-from pprint import pformat
 
 from lerobot.cameras.orbbec.configuration_orbbec import OrbbecCameraConfig  # noqa: F401
 from lerobot.cameras.realsense.configuration_realsense import RealSenseCameraConfig  # noqa: F401
@@ -43,7 +44,12 @@ from lerobot.processor import make_default_processors
 from lerobot.robots import make_robot_from_config
 from lerobot.robots.crp_arm_dual.crp_arm_dual import CRPArmDual
 from lerobot.robots.crp_arm_dual.sdk import exit_process_after_dual_disconnect
-from lerobot.scripts.crp_gp.config import DualGPTiming, RecordDualCRPConfig, teleop_cfg_from_record
+from lerobot.scripts.crp_gp.config import (
+    DualGPTiming,
+    RecordDualCRPConfig,
+    apply_z_floor_calib,
+    teleop_cfg_from_record,
+)
 from lerobot.scripts.crp_gp.loop import (
     TARGET_FRAME_NAME,
     align_dual_gp_for_episode,
@@ -51,20 +57,19 @@ from lerobot.scripts.crp_gp.loop import (
     prepare_dual_gp_session,
 )
 from lerobot.scripts.crp_gp.mappers.so101_urdf import SO101_ARM_MOTOR_NAMES, resolve_so101_urdf_path
-from lerobot.scripts.crp_gp.z_floor_calib import apply_z_floor_calib
-from lerobot.scripts.crp_gp.record_utils import (
-    assert_local_dataset_for_resume,
-    crp_dual_hw_action_features,
-    crp_dual_hw_observation_features,
-    prepare_new_dataset_root,
-    resolve_orbbec_top_camera,
-)
 from lerobot.scripts.crp_gp.record import (
     ignore_signals_during_cleanup,
     new_episode_events,
     record_loop_crp_dual,
     stdin_episode_hotkeys,
     wait_reset_between_episodes,
+)
+from lerobot.scripts.crp_gp.record_utils import (
+    assert_local_dataset_for_resume,
+    crp_dual_hw_action_features,
+    crp_dual_hw_observation_features,
+    prepare_new_dataset_root,
+    resolve_orbbec_top_camera,
 )
 from lerobot.scripts.crp_gp.ui_probe import GripperUiProbeManager, apply_ui_probe_connect_policy
 from lerobot.teleoperators import make_teleoperator_from_config
@@ -98,7 +103,6 @@ def _build_dataset_features(robot: CRPArmDual, *, use_videos: bool) -> dict:
 def record_dual_crp(cfg: RecordDualCRPConfig) -> LeRobotDataset:
     init_logging()
     apply_z_floor_calib(cfg)
-    logger.debug(pformat(asdict(cfg)))
 
     if cfg.display_data:
         init_rerun(session_name="recording")

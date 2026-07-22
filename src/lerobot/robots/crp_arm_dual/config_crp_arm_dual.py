@@ -19,6 +19,8 @@ CLI / config for dual CRP over one SDK session (``robot.type=crp_arm_dual``).
 
 ``ip1`` / ``ip2``: left and right controller addresses.
 Used by ``lerobot-crp-tele-dual`` and ``lerobot-crp-record-dual``.
+
+Also holds teach-pendant UI register indices used from Python (GP teleop / gripper).
 """
 
 from dataclasses import dataclass, field
@@ -26,6 +28,18 @@ from dataclasses import dataclass, field
 from lerobot.cameras import CameraConfig
 
 from ..config import RobotConfig
+
+# UI50: gripper open command/feedback (read via getui_probe; also in action as ui50).
+# UI57–58: teach-pendant speed/torque feedback (read via getui_probe subprocess only).
+GRIPPER_UI_OPEN = 50
+GRIPPER_UI_SPEED = 51
+GRIPPER_UI_TORQUE = 52
+GRIPPER_UI_ACC = 53
+GRIPPER_UI_DCC = 54
+GRIPPER_UI_TRIGGER = 55
+GRIPPER_UI_POSITION = 56
+GRIPPER_UI_SPEED_OUT = 57
+GRIPPER_UI_TORQUE_OUT = 58
 
 
 @RobotConfig.register_subclass("crp_arm_dual")

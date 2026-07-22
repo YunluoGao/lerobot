@@ -236,6 +236,7 @@ class ProcessorConfigKwargs(TypedDict, total=False):
 def make_pre_post_processors(
     policy_cfg: PreTrainedConfig,
     pretrained_path: str | None = None,
+    pretrained_revision: str | None = None,
     **kwargs: Unpack[ProcessorConfigKwargs],
 ) -> tuple[
     PolicyProcessorPipeline[dict[str, Any], dict[str, Any]],
@@ -253,6 +254,7 @@ def make_pre_post_processors(
         policy_cfg: The configuration of the policy for which to create processors.
         pretrained_path: An optional path to load pretrained processor pipelines from.
             If provided, pipelines are loaded from this path.
+        pretrained_revision: Optional Hub revision to pin when loading processors.
         **kwargs: Keyword arguments for processor configuration, as defined in
             `ProcessorConfigKwargs`.
 
@@ -293,6 +295,7 @@ def make_pre_post_processors(
             overrides=kwargs.get("preprocessor_overrides", {}),
             to_transition=batch_to_transition,
             to_output=transition_to_batch,
+            revision=pretrained_revision,
         )
         postprocessor = PolicyProcessorPipeline.from_pretrained(
             pretrained_model_name_or_path=pretrained_path,
@@ -302,6 +305,7 @@ def make_pre_post_processors(
             overrides=kwargs.get("postprocessor_overrides", {}),
             to_transition=policy_action_to_transition,
             to_output=transition_to_policy_action,
+            revision=pretrained_revision,
         )
         _reconnect_relative_absolute_steps(preprocessor, postprocessor)
         return preprocessor, postprocessor
@@ -509,6 +513,20 @@ def make_policy(
     if ds_meta is not None:
         kwargs["dataset_meta"] = ds_meta
 
+    if cfg.type == "pi05":
+        from lerobot.policies.pi05.configuration_pi05 import PI05Config
+        from lerobot.policies.pi05.subtask_config_utils import (
+            apply_pi05_subtask_dataset_defaults,
+            validate_pi05_subtask_dataset,
+            warn_pi05_subtask_config_mismatch,
+        )
+
+        if isinstance(cfg, PI05Config) and ds_meta is not None:
+            validate_pi05_subtask_dataset(cfg, ds_meta)
+            apply_pi05_subtask_dataset_defaults(cfg, ds_meta)
+        if isinstance(cfg, PI05Config) and cfg.pretrained_path:
+            warn_pi05_subtask_config_mismatch(cfg, cfg.pretrained_path)
+
     if not cfg.pretrained_path and cfg.use_peft:
         raise ValueError(
             "Instantiating a policy with `use_peft=True` without a checkpoint is not supported since that requires "
@@ -519,6 +537,7 @@ def make_policy(
         # Load a pretrained policy and override the config if needed (for example, if there are inference-time
         # hyperparameters that we want to vary).
         kwargs["pretrained_name_or_path"] = cfg.pretrained_path
+        kwargs["revision"] = cfg.pretrained_revision
         policy = policy_cls.from_pretrained(**kwargs)
     elif cfg.pretrained_path and cfg.use_peft:
         # Load a pretrained PEFT model on top of the policy. The pretrained path points to the folder/repo

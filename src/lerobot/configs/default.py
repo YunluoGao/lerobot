@@ -38,7 +38,9 @@ class DatasetConfig:
     # When True, video frames are returned as uint8 tensors (0-255) instead of float32 (0.0-1.0).
     # This reduces memory and speeds up DataLoader IPC. The training pipeline handles the conversion.
     return_uint8: bool = False
+    depth_output_unit: str = "mm"
     streaming: bool = False
+    eval_split: float = 0.0
 
     def __post_init__(self) -> None:
         if self.episodes is not None:
@@ -73,6 +75,12 @@ class EvalConfig:
     # `use_async_envs` specifies whether to use asynchronous environments (multiprocessing).
     # Defaults to True; automatically downgraded to SyncVectorEnv when batch_size=1.
     use_async_envs: bool = True
+    # Whether to record eval rollouts as a LeRobot dataset on disk.
+    recording: bool = False
+    # If set, push recorded eval datasets to the Hub under this repo id.
+    recording_repo_id: str | None = None
+    # Whether the pushed recording repositories should be private.
+    recording_private: bool = False
 
     def __post_init__(self) -> None:
         if self.batch_size == 0:
@@ -90,6 +98,13 @@ class EvalConfig:
         by_cpu = max(1, math.floor(cpu_cores * 0.7))
         return min(by_cpu, self.n_episodes, 64)
 
+@dataclass
+class JobConfig:
+    target: str | None = None
+    image: str = "huggingface/lerobot-gpu:latest"
+    timeout: str | None = "2d"
+    detach: bool = False
+    tags: list[str] = field(default_factory=list)
 
 @dataclass
 class PeftConfig:

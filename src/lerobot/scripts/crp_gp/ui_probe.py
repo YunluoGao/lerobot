@@ -26,18 +26,21 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from lerobot.robots.crp_arm_dual.crp_ui import (
+from lerobot.robots.crp_arm_dual.config_crp_arm_dual import (
     GRIPPER_UI_OPEN,
     GRIPPER_UI_POSITION,
     GRIPPER_UI_SPEED_OUT,
     GRIPPER_UI_TORQUE_OUT,
 )
-from lerobot.robots.crp_arm_dual.getui_probe.paths import DEFAULT_GETUI_PROBE_BINARY
 
 if TYPE_CHECKING:
     from lerobot.robots.crp_arm_dual.crp_arm_dual import CRPArmDual
 
 logger = logging.getLogger(__name__)
+
+# Native ``crp_getui_probe`` binary lives next to this package under robots/.
+GETUI_PROBE_DIR = Path(__file__).resolve().parents[2] / "robots" / "crp_arm_dual" / "getui_probe"
+DEFAULT_GETUI_PROBE_BINARY = GETUI_PROBE_DIR / "crp_getui_probe"
 
 _DEFAULT_UI_INDICES = (
     GRIPPER_UI_POSITION,
@@ -80,18 +83,6 @@ def ui_values_from_probe_payload(payload: dict[str, object]) -> dict[int, int]:
         except (TypeError, ValueError):
             continue
     return out
-
-
-def format_probe_ui_for_log(
-    latest: dict[int, int] | None,
-    indices: tuple[int, ...] = _DEFAULT_UI_INDICES,
-) -> str:
-    if not latest:
-        return "-"
-    parts: list[str] = []
-    for idx in indices:
-        parts.append(str(latest[idx]) if idx in latest else "?")
-    return ",".join(parts)
 
 
 def apply_ui_probe_connect_policy(

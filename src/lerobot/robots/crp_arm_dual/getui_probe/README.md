@@ -10,14 +10,14 @@
 | 场景 | 说明 |
 |------|------|
 | 遥操作 | `lerobot-crp-tele-dual` 默认 `--gripper_ui_probe=true`，心跳日志中的 `L_UI50` / `L_POSIT` 等 |
-| 录制 | UI50/57/58 写入数据集 `observation.state`（UI50=开合反馈，57/58=速度/力矩） |
-| 部署 | 策略观测中的夹爪 UI50/57/58（与训练一致） |
+| 录制 | `observation.state`：ui50←action；ui57 速度 + ui58 力矩（**不**做右臂地板） |
+| 部署 | ui50←上次下发；读 ui57/ui58；**仅部署**右臂 ui58&lt;15→0（适配重装后空载约 6–11） |
 
 | 项 | 说明 |
 |----|------|
 | 写入 UI50/51–54 | 主进程 `CrpRobotPy` |
 | 读取 UI50/56/57/58 | 本子进程（`--json` 模式） |
-| 默认索引 | `50,56,57,58`（与 `crp_ui.py` 一致） |
+| 默认索引 | `50,56,57,58`（与 `config_crp_arm_dual.py` 中 UI 常量一致） |
 | 默认频率 | `2 Hz`（`--gripper_ui_probe_hz`） |
 
 **首次使用前必须构建**（未构建时遥操作会打 warning，POSIT/SPEED/TORQUE 显示为 `?`）：
@@ -27,7 +27,7 @@ bash src/lerobot/robots/crp_arm_dual/getui_probe/build.sh
 lerobot-crp-tele-dual
 ```
 
-关闭子进程读数（部署会回退 SDK `get_ui`；录制 UI50/57/58 可能为 0）：
+关闭子进程读数（部署会回退 SDK `get_ui`；录制力矩 ui58 可能为 0）：
 
 ```bash
 lerobot-crp-tele-dual --gripper_ui_probe=false

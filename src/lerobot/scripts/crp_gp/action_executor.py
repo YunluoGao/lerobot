@@ -1,4 +1,4 @@
-"""Dual CRP joint + ui50 execution via GJ10 / set_GJs_second GJ20."""
+"""Dual CRP joint + ui50 execution via GJ10 / set_GJs_second GJ20, plus dataset replay."""
 
 from __future__ import annotations
 
@@ -6,35 +6,19 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
-from enum import Enum
 from typing import Any, Literal
 
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
 from lerobot.robots.crp_arm_dual.crp_arm_dual import CRPArmDual
 from lerobot.scripts.crp_gp.config import ACTION_UI_KEYS, JOINT_POS_KEYS, TeleoperateDualCRPConfig
 from lerobot.scripts.crp_gp.loop import ensure_gj_replay_ready, lock_gps_to_current_tcp
 from lerobot.tools import TrajectoryProcessor
+from lerobot.utils.constants import ACTION
+from lerobot.utils.robot_utils import precise_sleep
 
 logger = logging.getLogger(__name__)
 
 ArmLabel = Literal["left", "right"]
-
-
-class RightJointBackend(str, Enum):
-    """How to command the right arm (ip2)."""
-
-    AUTO = "auto"
-    SET_GJS_SECOND = "set_gjs_second"
-
-
-# Heuristic: joint delta (deg) -> user TCP delta (mm / deg) per joint index j1..j6.
-_JOINT_TO_GP_SCALE: tuple[float, float, float, float, float, float] = (
-    3.5,
-    3.5,
-    2.5,
-    1.0,
-    1.0,
-    1.0,
-)
 
 
 @dataclass
@@ -52,7 +36,6 @@ class CrpDualGjExecutorConfig:
     gj_register_right: int = 20
     gj_trajectory_group_size: int = 5
     max_joint_delta_deg: float | None = None
-    right_joint_backend: RightJointBackend = RightJointBackend.AUTO
     gp_align_delay_s: float = 0.0
     # Deploy-only: UI50 below this value is sent as 0 (fully closed). None = no remapping.
     gripper_ui50_close_threshold: int | None = None
@@ -94,21 +77,6 @@ def joint_tracking_error(current: list[float], target: list[float]) -> float:
     return max(abs(float(c) - float(t)) for c, t in zip(current, target, strict=True))
 
 
-def joints_to_gp_from_baseline(
-    baseline_joints: list[float],
-    baseline_tcp: list[float],
-    command_joints: list[float],
-    scales: tuple[float, float, float, float, float, float] = _JOINT_TO_GP_SCALE,
-) -> list[float]:
-    """Legacy baseline-relative map (kept for tests)."""
-    gp = [float(v) for v in baseline_tcp]
-    for i, (j0, jt, s) in enumerate(
-        zip(baseline_joints, command_joints, scales, strict=True)
-    ):
-        gp[i] += (float(jt) - float(j0)) * float(s)
-    return gp
-
-
 def _gj_command_matrix(joints: list[float], group_size: int) -> list[list[float]]:
     """Same layout as crp_arm connect init (``init_matrix`` × group_size)."""
     traj = TrajectoryProcessor(max_points=1, max_joints=group_size)
@@ -126,19 +94,12 @@ def _tele_cfg_for_gj_lock(robot: CRPArmDual, cfg: CrpDualGjExecutorConfig) -> Te
 _GJ_DUAL_ARM_GAP_S = 0.02
 
 
-def _resolve_right_backend(robot: CRPArmDual, cfg: CrpDualGjExecutorConfig) -> RightJointBackend:
-    pref = cfg.right_joint_backend
-    if pref is not RightJointBackend.AUTO:
-        return pref
-
-    crp = robot.crp_arm_robot
-    if hasattr(crp, "set_GJs_second"):
-        logger.debug("Right arm: set_GJs_second (ip2).")
-        return RightJointBackend.SET_GJS_SECOND
-    raise RuntimeError(
-        "set_GJs_second missing on CrpRobotPy; rebuild from ~/python_C++/CrpRobotPy "
-        "and deploy CrpRobotPy.so to third_party/CrpRobotPy/"
-    )
+def _ensure_set_gjs_second(robot: CRPArmDual) -> None:
+    if not hasattr(robot.crp_arm_robot, "set_GJs_second"):
+        raise RuntimeError(
+            "set_GJs_second missing on CrpRobotPy; rebuild from ~/python_C++/CrpRobotPy "
+            "and deploy CrpRobotPy.so to third_party/CrpRobotPy/"
+        )
 
 
 def _send_left_gjs(
@@ -148,14 +109,11 @@ def _send_left_gjs(
     return ok, f"set_GJs(left,GJ{gj_register})"
 
 
-def _send_right_joints(
+def _send_right_gjs(
     robot: CRPArmDual,
     gj_register: int,
     matrix: list[list[float]],
-    backend: RightJointBackend,
 ) -> tuple[bool, str]:
-    if backend is not RightJointBackend.SET_GJS_SECOND:
-        raise RuntimeError(f"unsupported right joint backend: {backend.value}")
     ok = robot.set_GJs_second(gj_register, matrix)
     return ok, f"set_GJs_second(GJ{gj_register})"
 
@@ -196,15 +154,11 @@ class CrpDualGjExecutor:
         self._robot = robot
         self._cfg = cfg
         self._lock = threading.RLock()
-        self._right_backend = _resolve_right_backend(robot, cfg)
+        _ensure_set_gjs_second(robot)
         self._gj_initialized = False
         self._lag_log_interval_s = 1.0
         self._last_lag_log_t = 0.0
-
-        if self._right_backend is RightJointBackend.SET_GJS_SECOND:
-            logger.debug("Right arm joint path: set_GJs_second (ip2).")
-        else:
-            logger.debug("Right arm joint backend: %s", self._right_backend.value)
+        logger.debug("Right arm joint path: set_GJs_second (ip2).")
         if cfg.gripper_ui50_close_threshold is not None:
             logger.info(
                 "UI50 close threshold: values < %d sent as 0 (fully closed).",
@@ -237,11 +191,10 @@ class CrpDualGjExecutor:
         with self._lock:
             ok_left, left_path = _send_left_gjs(self._robot, self._cfg.gj_register_left, left_mat)
             time.sleep(_GJ_DUAL_ARM_GAP_S)
-            ok_right, right_path = _send_right_joints(
+            ok_right, right_path = _send_right_gjs(
                 self._robot,
                 self._cfg.gj_register_right,
                 right_mat,
-                self._right_backend,
             )
         return ok_left, ok_right, right_path
 
@@ -291,15 +244,6 @@ class CrpDualGjExecutor:
 
         return sent
 
-    def hold_current_pose(self) -> dict[str, float]:
-        if not self._gj_initialized:
-            self.init_gj_registers()
-            return {}
-        snap = read_dual_joint_snapshot(self._robot)
-        action = {f"left_j{i}.pos": snap.left[i - 1] for i in range(1, 7)}
-        action.update({f"right_j{i}.pos": snap.right[i - 1] for i in range(1, 7)})
-        return self.send_action(action)
-
 
 def validate_dual_action_keys(names: list[str]) -> None:
     missing = [k for k in JOINT_POS_KEYS if k not in names]
@@ -308,3 +252,95 @@ def validate_dual_action_keys(names: list[str]) -> None:
     missing_ui = [k for k in ACTION_UI_KEYS if k not in names]
     if missing_ui:
         logger.warning("Dataset action missing ui50 keys (gripper may not move): %s", missing_ui)
+
+
+@dataclass
+class ReplayLoopResult:
+    frames: int
+    aborted: bool = False
+
+
+def _check_stationary_motion(
+    robot: CRPArmDual,
+    start_joints,
+    *,
+    sent_frames: int,
+    motion_check_after: int,
+    stationary_warned: bool,
+) -> bool:
+    if stationary_warned or sent_frames < motion_check_after:
+        return stationary_warned
+    now = read_dual_joint_snapshot(robot)
+    left_moved = max(abs(a - b) for a, b in zip(now.left, start_joints.left, strict=True))
+    right_moved = max(abs(a - b) for a, b in zip(now.right, start_joints.right, strict=True))
+    if left_moved < 1.0 and right_moved < 1.0:
+        logger.warning(
+            "Arms barely moved after %d frames (left Δmax=%.2fdeg right Δmax=%.2fdeg). "
+            "GJ registers updated but arms did not move — ensure GP was locked at session "
+            "start and teach-pendant program is running (solid green).",
+            sent_frames,
+            left_moved,
+            right_moved,
+        )
+    return True
+
+
+def replay_episode_crp_dual(
+    robot: CRPArmDual,
+    dataset: LeRobotDataset,
+    executor: CrpDualGjExecutor,
+    *,
+    fps: float,
+) -> ReplayLoopResult:
+    """Replay one dataset episode on dual CRP arms (GJ10 + set_GJs_second GJ20)."""
+    if dataset.num_frames == 0:
+        logger.warning("Episode has 0 frames; nothing to replay.")
+        return ReplayLoopResult(frames=0)
+
+    action_names = list(dataset.meta.features[ACTION]["names"])
+    validate_dual_action_keys(action_names)
+
+    logger.info(
+        "Replaying %s episode %s: %d frames @ %.3f Hz",
+        dataset.repo_id,
+        dataset.episodes,
+        dataset.num_frames,
+        fps,
+    )
+
+    executor.init_gj_registers()
+    start_joints = read_dual_joint_snapshot(robot)
+
+    interval_s = 1.0 / float(fps)
+    sent_frames = 0
+    stationary_warned = False
+    motion_check_after = max(int(fps * 3), 1)
+
+    for idx in range(dataset.num_frames):
+        loop_t0 = time.perf_counter()
+
+        if not robot.is_connected:
+            logger.error("CRP disconnected during replay at frame %d; stopping.", idx)
+            return ReplayLoopResult(frames=sent_frames, aborted=True)
+
+        action_array = dataset[idx][ACTION]
+        action = action_array_to_dict(action_names, action_array)
+        executor.send_action(action)
+        sent_frames += 1
+
+        if idx == 0 or (idx + 1) % max(1, int(fps)) == 0:
+            logger.info("Replay frame %d/%d", idx + 1, dataset.num_frames)
+
+        stationary_warned = _check_stationary_motion(
+            robot,
+            start_joints,
+            sent_frames=sent_frames,
+            motion_check_after=motion_check_after,
+            stationary_warned=stationary_warned,
+        )
+
+        dt_s = time.perf_counter() - loop_t0
+        precise_sleep(max(interval_s - dt_s, 0.0))
+
+    logger.info("Replay finished: %d frames sent.", sent_frames)
+    return ReplayLoopResult(frames=sent_frames)

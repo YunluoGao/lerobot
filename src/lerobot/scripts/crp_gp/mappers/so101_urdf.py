@@ -9,6 +9,7 @@ Units:
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
@@ -20,13 +21,15 @@ try:
 except Exception:  # pragma: no cover - optional runtime dependency guard
     ScipyRotation = None
 
-from lerobot.robots.crp_arm_dual.crp_ui import GRIPPER_UI_OPEN
+from lerobot.robots.crp_arm_dual.config_crp_arm_dual import GRIPPER_UI_OPEN
+from lerobot.utils.constants import HF_LEROBOT_HOME
 
 WRIST_ROLL_ACTION_KEY = "wrist_roll.pos"
 WRIST_FLEX_ACTION_KEY = "wrist_flex.pos"
 WRIST_FLEX_SCIPY_AXIS = "x"
 
-SO101_DEFAULT_URDF_REL = Path("third_party") / "SO101" / "so101_new_calib.urdf"
+SO101_URDF_FILENAME = "so101_new_calib.urdf"
+SO101_MODELS_DIRNAME = "SO101"
 
 SO101_ARM_MOTOR_NAMES: tuple[str, ...] = (
     "shoulder_pan",
@@ -38,6 +41,15 @@ SO101_ARM_MOTOR_NAMES: tuple[str, ...] = (
 
 DEFAULT_Z_FLOOR_MM = 42.0
 DEFAULT_Z_SCALE = 2.0
+
+
+def default_so101_models_dir() -> Path:
+    """``$HF_LEROBOT_HOME/models/SO101`` (same home tree as calibration)."""
+    return HF_LEROBOT_HOME / "models" / SO101_MODELS_DIRNAME
+
+
+def default_so101_urdf_path() -> Path:
+    return default_so101_models_dir() / SO101_URDF_FILENAME
 
 
 def so101_gripper_pos_to_crp_ui50(gripper_0_100: float) -> int:
@@ -96,18 +108,6 @@ def gp_position_step(
     return xyz + [float(target_pose[3]), float(target_pose[4]), float(target_pose[5])]
 
 
-class TrajectoryProcessor:
-    """Back-compat alias for ``gp_position_step``."""
-
-    def trajectory_differential(
-        self,
-        current_pose: Sequence[float],
-        target_pose: Sequence[float],
-        step_length: float = 0.1,
-    ) -> list[float]:
-        return gp_position_step(current_pose, target_pose, step_length)
-
-
 def pose_to_crp_gp(pose6: list[float]) -> list[float]:
     x, y, z, roll, pitch, yaw = (float(v) for v in pose6)
     return [
@@ -121,19 +121,35 @@ def pose_to_crp_gp(pose6: list[float]) -> list[float]:
 
 
 def resolve_so101_urdf_path(urdf_path: str | None = None) -> str:
+    """Resolve SO101 URDF for CRP leader FK.
+
+    Search order:
+    1. Explicit ``urdf_path`` argument
+    2. ``SO101_URDF`` environment variable
+    3. ``$HF_LEROBOT_HOME/models/SO101/so101_new_calib.urdf``
+    """
     if urdf_path:
         resolved = Path(urdf_path).expanduser().resolve()
         if not resolved.is_file():
             raise FileNotFoundError(f"Can not find URDF: {resolved}")
         return str(resolved)
 
-    here = Path(__file__).resolve()
-    for parent in here.parents:
-        candidate = parent / SO101_DEFAULT_URDF_REL
-        if candidate.is_file():
-            return str(candidate.resolve())
+    env_path = os.environ.get("SO101_URDF", "").strip()
+    if env_path:
+        resolved = Path(env_path).expanduser().resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"SO101_URDF is set but file missing: {resolved}")
+        return str(resolved)
 
-    raise FileNotFoundError(f"Can not find {SO101_DEFAULT_URDF_REL}")
+    cache_urdf = default_so101_urdf_path()
+    if cache_urdf.is_file():
+        return str(cache_urdf.resolve())
+
+    raise FileNotFoundError(
+        "Can not find SO101 URDF. Install model files under "
+        f"{default_so101_models_dir()} (need {SO101_URDF_FILENAME} + assets/), "
+        "or set SO101_URDF=/path/to/so101_new_calib.urdf."
+    )
 
 
 def leader_action_to_joint_degrees(
@@ -341,10 +357,12 @@ __all__ = [
     "DEFAULT_Z_SCALE",
     "GRIPPER_UI_OPEN",
     "SO101_ARM_MOTOR_NAMES",
+    "SO101_URDF_FILENAME",
     "WRIST_FLEX_ACTION_KEY",
     "WRIST_ROLL_ACTION_KEY",
     "CrpGPAlignState",
-    "TrajectoryProcessor",
+    "default_so101_models_dir",
+    "default_so101_urdf_path",
     "get_endpose2Crp_urdf",
     "get_wrist_flex_deg",
     "get_wrist_roll_deg",

@@ -2,10 +2,16 @@ from __future__ import annotations
 
 from lerobot.cameras.orbbec.configuration_orbbec import OrbbecCameraConfig
 from lerobot.robots.crp_arm_dual.config_crp_arm_dual import CRPArmDualConfig
-from lerobot.scripts.crp_gp.config import CrpDualDatasetRecordConfig, OBS_UI_KEYS, _default_cameras
+from lerobot.scripts.crp_gp.config import (
+    CrpDualDatasetRecordConfig,
+    OBS_UI_KEYS,
+    RIGHT_UI58_NOISE_FLOOR,
+    _default_cameras,
+)
 from lerobot.scripts.crp_gp.record_utils import (
     UI_OBS_READ_SPEC,
-    format_deploy_gripper_log_line,
+    finalize_obs_ui,
+    floor_right_ui58,
     resolve_orbbec_top_camera,
 )
 import pytest
@@ -29,11 +35,53 @@ def test_resolve_orbbec_top_camera_applies_orbbec_serial_env(monkeypatch) -> Non
     assert top.serial_number == "CP0T263000CW"
 
 
-def test_obs_ui_keys_match_ui_obs_read_spec() -> None:
+def test_obs_ui_keys_match_finalize_and_read_spec() -> None:
+    assert OBS_UI_KEYS == (
+        "left_ui50",
+        "left_ui57",
+        "left_ui58",
+        "right_ui50",
+        "right_ui57",
+        "right_ui58",
+    )
     spec_keys = tuple(obs_key for *_rest, obs_key in UI_OBS_READ_SPEC)
-    assert spec_keys == OBS_UI_KEYS
-    assert "left_ui50" in OBS_UI_KEYS
-    assert "left_ui56" not in OBS_UI_KEYS
+    assert spec_keys == ("left_ui57", "left_ui58", "right_ui57", "right_ui58")
+
+
+def test_finalize_obs_ui_record_keeps_raw_right_ui58() -> None:
+    obs = finalize_obs_ui(
+        {"left_ui50": 200.0, "right_ui50": 10.0},
+        {
+            "left_ui57": 12.0,
+            "left_ui58": 80.0,
+            "right_ui57": 8.0,
+            "right_ui58": 11.0,
+        },
+        apply_right_ui58_floor=False,
+    )
+    assert obs["left_ui50"] == 200.0
+    assert obs["left_ui57"] == 12.0
+    assert obs["right_ui57"] == 8.0
+    assert obs["left_ui58"] == 80.0
+    assert obs["right_ui58"] == 11.0
+
+
+def test_finalize_obs_ui_deploy_floors_right_ui58() -> None:
+    obs = finalize_obs_ui(
+        {"left_ui50": 200.0, "right_ui50": 10.0},
+        {
+            "left_ui57": 12.0,
+            "left_ui58": 80.0,
+            "right_ui57": 8.0,
+            "right_ui58": 11.0,
+        },
+        apply_right_ui58_floor=True,
+    )
+    assert obs["right_ui58"] == 0.0
+    assert obs["left_ui58"] == 80.0
+    assert floor_right_ui58(15.0) == 15.0
+    assert floor_right_ui58(14.9) == 0.0
+    assert RIGHT_UI58_NOISE_FLOOR == 15.0
 
 
 def test_crp_dual_dataset_record_config_requires_single_task() -> None:
@@ -42,15 +90,3 @@ def test_crp_dual_dataset_record_config_requires_single_task() -> None:
 
     cfg = CrpDualDatasetRecordConfig(single_task="assemble")
     assert cfg.single_task == "assemble"
-
-
-def test_format_deploy_gripper_log_line() -> None:
-    line = format_deploy_gripper_log_line(
-        tick=3,
-        sent={"left_ui50": 0.0, "right_ui50": 200.0},
-        feedback={"left_ui56": 5.0, "left_ui58": 42.0, "right_ui56": 180.0, "right_ui58": 88.0},
-    )
-    assert line == (
-        "tick=3 L_ui50_sent=0 R_ui50_sent=200 | "
-        "obs L_ui56=5 L_ui58=42 | R_ui56=180 R_ui58=88"
-    )

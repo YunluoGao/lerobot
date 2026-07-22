@@ -16,8 +16,9 @@
 Deploy a trained policy on dual CRP arms (GJ10 + ``set_GJs_second`` GJ20).
 
 Left/right joint + ui50 commands go through ``CrpDualGjExecutor`` (same path as
-``lerobot-crp-replay-dual``). Observations: CRP joints, gripper UI50/57/58 (via ``crp_getui_probe``
-subprocess, same as record), and cameras on ``--robot.cameras`` (must match training).
+``lerobot-crp-replay-dual``). Observations: CRP joints, gripper obs UI (ui50 from last
+sent action, ui57 speed, ui58 torque with right_ui58 below 15 mapped to 0) via ``crp_getui_probe``,
+and cameras on ``--robot.cameras`` (must match training).
 
 Examples:
 
@@ -39,6 +40,9 @@ lerobot-crp-deploy-dual \\
     --duration_s=300 \\
     --max_joint_delta_deg=5 \\
     --speed_ratio=15
+
+# Constant train dims (std≈0, e.g. right_ui58) are clamped to train mean by default.
+# Disable with: --clamp_constant_state_dims=false
 ```
 
 Before motion: teach programs STOP → connect → seed GJ → countdown → press START on both pendants.
@@ -47,78 +51,30 @@ Stop ``lerobot-crp-tele-dual`` / ``lerobot-crp-record-dual`` first. Press the ex
 
 import logging
 import sys
-from dataclasses import asdict, dataclass, field
-from pathlib import Path
-from pprint import pformat
 
+from lerobot.cameras.orbbec.configuration_orbbec import OrbbecCameraConfig  # noqa: F401
+from lerobot.cameras.realsense.configuration_realsense import RealSenseCameraConfig  # noqa: F401
+from lerobot.common.control_utils import init_keyboard_listener
 from lerobot.configs import parser
-from lerobot.configs.policies import PreTrainedConfig
 from lerobot.processor import make_default_processors
 from lerobot.robots import make_robot_from_config
-from lerobot.robots.crp_arm_dual.config_crp_arm_dual import CRPArmDualConfig
 from lerobot.robots.crp_arm_dual.crp_arm_dual import CRPArmDual
 from lerobot.robots.crp_arm_dual.sdk import exit_process_after_dual_disconnect
-from lerobot.scripts.crp_gp.action_executor import CrpDualGjExecutor, CrpDualGjExecutorConfig, RightJointBackend
-from lerobot.scripts.crp_gp.config import (
-    TeleoperateDualCRPConfig,
-    _default_robot_for_record,
-    ensure_crp_dual_default_cameras,
-)
+from lerobot.scripts.crp_gp.action_executor import CrpDualGjExecutor, CrpDualGjExecutorConfig
+from lerobot.scripts.crp_gp.config import DeployDualCRPConfig, TeleoperateDualCRPConfig
 from lerobot.scripts.crp_gp.deploy import load_policy_bundle, run_policy_deploy_crp_dual
 from lerobot.scripts.crp_gp.loop import lock_gps_to_current_tcp, prepare_dual_gp_session
 from lerobot.scripts.crp_gp.record_utils import resolve_orbbec_top_camera, validate_crp_dual_observation_features
-from lerobot.cameras.orbbec.configuration_orbbec import OrbbecCameraConfig  # noqa: F401
 from lerobot.scripts.crp_gp.ui_probe import GripperUiProbeManager, apply_ui_probe_connect_policy
-from lerobot.common.control_utils import init_keyboard_listener
 from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.utils import init_logging, log_say
 
 logger = logging.getLogger(__name__)
 
 
-@dataclass
-class DeployDualCRPConfig:
-    robot: CRPArmDualConfig = field(default_factory=_default_robot_for_record)
-    policy: PreTrainedConfig | None = None
-    single_task: str = "assemble"
-    rename_map: dict[str, str] = field(default_factory=dict)
-    fps: float = 4.0
-    duration_s: float | None = 60.0
-    gj_register_left: int = 10
-    gj_register_right: int = 20
-    gj_trajectory_group_size: int = 5
-    max_joint_delta_deg: float | None = 3.0
-    speed_ratio: int | None = 10
-    gp_lock_on_exit: bool = True
-    gp_align_delay_s: float = 5.0
-    right_joint_backend: str = "auto"
-    gripper_ui_probe: bool = True
-    gripper_ui_probe_hz: float = 1.0
-    # Policy UI50 below this value is sent as 0 (fully closed). null disables remapping.
-    gripper_ui50_close_threshold: int | None = 100
-    play_sounds: bool = True
-
-    def __post_init__(self) -> None:
-        policy_path = parser.get_path_arg("policy")
-        if policy_path:
-            cli_overrides = parser.get_cli_overrides("policy")
-            self.policy = PreTrainedConfig.from_pretrained(policy_path, cli_overrides=cli_overrides)
-            self.policy.pretrained_path = Path(policy_path)
-        if self.policy is None:
-            raise ValueError(
-                "Deploy requires --policy.path=outputs/.../checkpoints/last/pretrained_model"
-            )
-        ensure_crp_dual_default_cameras(self.robot)
-
-    @classmethod
-    def __get_path_fields__(cls) -> list[str]:
-        return ["policy"]
-
-
 @parser.wrap()
 def deploy_dual_crp(cfg: DeployDualCRPConfig) -> None:
     init_logging()
-    logger.debug(pformat(asdict(cfg)))
 
     assert cfg.policy is not None and cfg.policy.pretrained_path is not None
 
@@ -141,7 +97,6 @@ def deploy_dual_crp(cfg: DeployDualCRPConfig) -> None:
         gj_register_right=cfg.gj_register_right,
         gj_trajectory_group_size=cfg.gj_trajectory_group_size,
         max_joint_delta_deg=cfg.max_joint_delta_deg,
-        right_joint_backend=RightJointBackend(cfg.right_joint_backend),
         gp_align_delay_s=cfg.gp_align_delay_s,
         gripper_ui50_close_threshold=cfg.gripper_ui50_close_threshold,
     )
@@ -181,6 +136,7 @@ def deploy_dual_crp(cfg: DeployDualCRPConfig) -> None:
             duration_s=cfg.duration_s,
             single_task=cfg.single_task,
             events=events,
+            clamp_constant_state_dims_enabled=cfg.clamp_constant_state_dims,
         )
         if result.aborted:
             exit_code = 1

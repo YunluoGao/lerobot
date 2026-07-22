@@ -170,9 +170,6 @@ outputs/
 *.mo
 *.pot
 
-# Dev folders
-.cache/*
-*.stl
-*.urdf
-*.xml
-*.part
+# Orbbec / camera runtime logs
+Log/
+*.log.txt
