@@ -46,7 +46,7 @@ OBS_UI_KEYS: tuple[str, ...] = (
 )
 ACTION_UI_KEYS: tuple[str, ...] = ("left_ui50", "right_ui50")
 # Deploy-only: zero right-arm ui58 below this (post-reinstall idle ~6–11). Record/train leave raw.
-RIGHT_UI58_NOISE_FLOOR: float = 15.0
+RIGHT_UI58_NOISE_FLOOR: float = 25.0
 
 CRP_DUAL_Z_FLOOR_CALIB_FILENAME = "crp_dual_z_floor.json"
 
